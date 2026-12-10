@@ -1,4 +1,5 @@
 import argparse
+import concurrent.futures
 import json
 import os
 import sys
@@ -13,7 +14,6 @@ except ImportError:
 try:
     import numpy as np
 except ImportError:
-    numpy = None
     np = None
 
 try:
@@ -53,15 +53,37 @@ def parse_size(size_str):
     parts = size_str.lower().split("x")
     if len(parts) != 2:
         return None
-    return (int(parts[0]), int(parts[1]))  # (width, height)
+    return (int(parts[0]), int(parts[1]))
 
 
-def process_cpu_opencv(img_paths, out_dir, ops, target_wh):
+def _run_opencv_pipeline(bgr, ops, target_wh, gauss_5x5):
+    cur = bgr
+
+    if "resize" in ops and target_wh is not None:
+        cur = cv2.resize(cur, target_wh, interpolation=cv2.INTER_LINEAR)
+
+    if "grayscale" in ops:
+        cur = cv2.cvtColor(cur, cv2.COLOR_BGR2GRAY)
+
+    if "gaussian" in ops:
+        cur_f = cur.astype(np.float32) / 255.0
+        cur_f = cv2.filter2D(cur_f, -1, gauss_5x5, borderType=cv2.BORDER_REPLICATE)
+        cur = np.clip(cur_f * 255.0, 0, 255).astype(np.uint8)
+
+    if "sobel" in ops:
+        gray_u8 = cv2.cvtColor(cur, cv2.COLOR_BGR2GRAY) if cur.ndim == 3 else cur
+        gray_f = gray_u8.astype(np.float32) / 255.0
+        gx = cv2.Sobel(gray_f, cv2.CV_32F, 1, 0, ksize=3, borderType=cv2.BORDER_REPLICATE)
+        gy = cv2.Sobel(gray_f, cv2.CV_32F, 0, 1, ksize=3, borderType=cv2.BORDER_REPLICATE)
+        mag = np.sqrt(gx * gx + gy * gy + 1e-6)
+        cur = np.clip(mag * 255.0, 0, 255).astype(np.uint8)
+
+    return cur
+
+
+def process_cpu_opencv(img_paths, out_dir, ops, target_wh, parallel=True):
     if cv2 is None or np is None:
         raise RuntimeError("OpenCV (cv2) and NumPy are required for Python CPU mode.")
-
-    # True sequential baseline
-    cv2.setNumThreads(1)
 
     gauss_5x5 = (
         np.array(
@@ -79,46 +101,65 @@ def process_cpu_opencv(img_paths, out_dir, ops, target_wh):
 
     total = len(img_paths)
     total_compute_s = 0.0
+    per_image_ms = []
 
-    for idx, src_path in enumerate(img_paths):
-        bgr = cv2.imread(str(src_path), cv2.IMREAD_COLOR)
-        if bgr is None:
-            continue
+    if not parallel:
+        cv2.setNumThreads(1)
+        for idx, src_path in enumerate(img_paths):
+            bgr = cv2.imread(str(src_path), cv2.IMREAD_COLOR)
+            if bgr is None:
+                continue
 
-        t0 = time.perf_counter()
-        cur = bgr
+            t0 = time.perf_counter()
+            cur = _run_opencv_pipeline(bgr, ops, target_wh, gauss_5x5)
+            dt_s = time.perf_counter() - t0
+            total_compute_s += dt_s
+            per_image_ms.append(round(dt_s * 1000.0, 3))
 
-        if "resize" in ops and target_wh is not None:
-            cur = cv2.resize(cur, target_wh, interpolation=cv2.INTER_LINEAR)
+            cv2.imwrite(str(out_dir / f"{idx:06d}.png"), cur)
+            if (idx + 1) % 5 == 0 or idx + 1 == total:
+                print(json.dumps({"type": "progress", "done": idx + 1, "total": total}), flush=True)
 
-        if "grayscale" in ops:
-            cur = cv2.cvtColor(cur, cv2.COLOR_BGR2GRAY)
+        return total_compute_s * 1000.0, f"OpenCV {cv2.__version__} (1-Thread Sequential)", per_image_ms
 
-        if "gaussian" in ops:
-            cur_f = cur.astype(np.float32) / 255.0
-            cur_f = cv2.filter2D(cur_f, -1, gauss_5x5, borderType=cv2.BORDER_REPLICATE)
-            cur = np.clip(cur_f * 255.0, 0, 255).astype(np.uint8)
+    workers = max(2, os.cpu_count() or 4)
+    cv2.setNumThreads(1)
+    chunk_size = max(workers, 16)
 
-        if "sobel" in ops:
-            gray_u8 = cv2.cvtColor(cur, cv2.COLOR_BGR2GRAY) if cur.ndim == 3 else cur
-            gray_f = gray_u8.astype(np.float32) / 255.0
-            gx = cv2.Sobel(gray_f, cv2.CV_32F, 1, 0, ksize=3, borderType=cv2.BORDER_REPLICATE)
-            gy = cv2.Sobel(gray_f, cv2.CV_32F, 0, 1, ksize=3, borderType=cv2.BORDER_REPLICATE)
-            mag = np.sqrt(gx * gx + gy * gy + 1e-6)
-            cur = np.clip(mag * 255.0, 0, 255).astype(np.uint8)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, total, chunk_size):
+            chunk_paths = img_paths[start : start + chunk_size]
+            loaded = []
+            for offset, p in enumerate(chunk_paths):
+                bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+                if bgr is not None:
+                    loaded.append((start + offset, bgr))
 
-        total_compute_s += time.perf_counter() - t0
+            if not loaded:
+                continue
 
-        out_path = out_dir / f"{idx:06d}.png"
-        cv2.imwrite(str(out_path), cur)
+            t0 = time.perf_counter()
+            outputs = list(
+                pool.map(
+                    lambda item: (item[0], _run_opencv_pipeline(item[1], ops, target_wh, gauss_5x5)),
+                    loaded,
+                )
+            )
+            dt_s = time.perf_counter() - t0
+            total_compute_s += dt_s
+            per_item_ms = round((dt_s * 1000.0) / max(1, len(loaded)), 3)
+            per_image_ms.extend([per_item_ms] * len(loaded))
 
-        if (idx + 1) % 5 == 0 or idx + 1 == total:
-            print(json.dumps({"type": "progress", "done": idx + 1, "total": total}), flush=True)
+            for out_idx, img_out in outputs:
+                cv2.imwrite(str(out_dir / f"{out_idx:06d}.png"), img_out)
 
-    return total_compute_s * 1000.0, f"OpenCV {cv2.__version__} (CPU Sequential)"
+            done_count = min(total, start + len(chunk_paths))
+            print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
+
+    return total_compute_s * 1000.0, f"OpenCV {cv2.__version__} ({workers}-Core Parallel)", per_image_ms
 
 
-def process_gpu_cuda(img_paths, out_dir, ops, target_wh):
+def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
     if torch is None or not torch.cuda.is_available():
         raise RuntimeError("No NVIDIA CUDA GPU detected by PyTorch on this system.")
     if cv2 is None or np is None:
@@ -157,10 +198,11 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh):
     _ = F.conv2d(dummy[:, 0:1], gauss_5x5, padding=2)
     torch.cuda.synchronize()
 
-    # Batch size of 4 keeps VRAM safe on 2GB GPUs while saturating CUDA cores
-    batch_size = 4 if target_wh is not None else 1
+    # Sequential processes 1 image at a time; Parallel batches 4 images across CUDA SMs
+    batch_size = 4 if (parallel and target_wh is not None and "resize" in ops) else 1
     total = len(img_paths)
     total_compute_s = 0.0
+    per_image_ms = []
 
     for start in range(0, total, batch_size):
         chunk_paths = img_paths[start : start + batch_size]
@@ -192,7 +234,6 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh):
             ]
             batch = torch.cat(tensors, dim=0)
         else:
-            # Original sizes may differ, process single tensor
             batch = torch.from_numpy(rgb_list[0]).to(device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float() / 255.0
 
         cur = batch
@@ -217,7 +258,10 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh):
 
         out_u8 = (torch.clamp(cur, 0.0, 1.0) * 255.0).byte().cpu().numpy()
         torch.cuda.synchronize()
-        total_compute_s += time.perf_counter() - t0
+        dt_s = time.perf_counter() - t0
+        total_compute_s += dt_s
+        per_item_ms = round((dt_s * 1000.0) / max(1, len(rgb_list)), 3)
+        per_image_ms.extend([per_item_ms] * len(rgb_list))
 
         for b_idx, out_idx in enumerate(valid_indices):
             arr = out_u8[b_idx]
@@ -230,7 +274,20 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh):
         done_count = min(total, start + len(chunk_paths))
         print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
 
-    return total_compute_s * 1000.0, gpu_name
+    mode_label = f"{gpu_name} (Batched Parallel)" if parallel else f"{gpu_name} (1-Image Sequential)"
+    return total_compute_s * 1000.0, mode_label, per_image_ms
+
+
+def downsample_series(values, max_points=240):
+    if not values:
+        return []
+    n = len(values)
+    if n <= max_points:
+        return [round(float(v), 3) for v in values]
+    return [
+        round(float(values[min(n - 1, round(i * (n - 1) / (max_points - 1)))]), 3)
+        for i in range(max_points)
+    ]
 
 
 def main():
@@ -241,6 +298,7 @@ def main():
     parser.add_argument("--mode", choices=["cpu", "gpu"], default="cpu")
     parser.add_argument("--ops", type=str, default="resize,grayscale,gaussian,sobel")
     parser.add_argument("--size", type=str, default="1920x1080")
+    parser.add_argument("--parallel", type=int, choices=[0, 1], default=1)
     args = parser.parse_args()
 
     if args.probe:
@@ -264,12 +322,17 @@ def main():
 
     ops = {op.strip() for op in args.ops.split(",") if op.strip()}
     target_wh = parse_size(args.size)
+    is_parallel = args.parallel == 1
 
     try:
         if args.mode == "gpu":
-            total_ms, device_name = process_gpu_cuda(img_paths, out_dir, ops, target_wh)
+            total_ms, device_name, per_image_ms = process_gpu_cuda(
+                img_paths, out_dir, ops, target_wh, parallel=is_parallel
+            )
         else:
-            total_ms, device_name = process_cpu_opencv(img_paths, out_dir, ops, target_wh)
+            total_ms, device_name, per_image_ms = process_cpu_opencv(
+                img_paths, out_dir, ops, target_wh, parallel=is_parallel
+            )
 
         print(
             json.dumps(
@@ -278,6 +341,7 @@ def main():
                     "count": len(img_paths),
                     "totalMs": round(total_ms, 3),
                     "deviceName": device_name,
+                    "perImageMs": downsample_series(per_image_ms),
                 }
             ),
             flush=True,

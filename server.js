@@ -283,7 +283,7 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && url.pathname === '/api/benchmarks') {
     try {
-      const raw = await readRequestBody(req, 128 * 1024);
+      const raw = await readRequestBody(req, 256 * 1024);
       const entry = JSON.parse(raw);
       const count = Math.max(1, Number(entry.imageCount) || 1);
       const mode = String(entry.mode || 'GPU').toUpperCase();
@@ -292,12 +292,26 @@ const server = http.createServer(async (req, res) => {
       const cpuTotalMs = isCompare ? Math.max(0.001, Number(entry.cpuTotalMs) || 0) : null;
       const gpuTotalMs = isCompare ? Math.max(0.001, Number(entry.gpuTotalMs) || 0) : null;
 
+      const sanitizeSeries = (arr, maxPoints = 240) => {
+        if (!Array.isArray(arr) || !arr.length) return null;
+        const clean = arr.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v >= 0);
+        if (!clean.length) return null;
+        if (clean.length <= maxPoints) return clean.map((v) => +v.toFixed(3));
+        const sampled = [];
+        for (let i = 0; i < maxPoints; i++) {
+          const idx = Math.min(clean.length - 1, Math.round((i * (clean.length - 1)) / (maxPoints - 1)));
+          sampled.push(+clean[idx].toFixed(3));
+        }
+        return sampled;
+      };
+
       const record = {
         id: Date.now(),
         timestamp: new Date().toISOString(),
         folderName: String(entry.folderName || 'Selected Folder').slice(0, 80),
         imageCount: count,
         mode,
+        executionType: entry.executionType ? String(entry.executionType).slice(0, 20) : 'Parallel',
         engine: String(entry.engine || 'Integrated GPU').slice(0, 60),
         deviceName: String(entry.deviceName || '').slice(0, 280),
         cpuDeviceName: entry.cpuDeviceName ? String(entry.cpuDeviceName).slice(0, 140) : null,
@@ -314,6 +328,9 @@ const server = http.createServer(async (req, res) => {
         cpuFps: cpuTotalMs !== null ? +((count * 1000) / cpuTotalMs).toFixed(1) : null,
         gpuFps: gpuTotalMs !== null ? +((count * 1000) / gpuTotalMs).toFixed(1) : null,
         speedup: isCompare && cpuTotalMs && gpuTotalMs ? +(cpuTotalMs / gpuTotalMs).toFixed(2) : null,
+        perImageMs: !isCompare ? sanitizeSeries(entry.perImageMs) : null,
+        cpuPerImageMs: isCompare ? sanitizeSeries(entry.cpuPerImageMs) : null,
+        gpuPerImageMs: isCompare ? sanitizeSeries(entry.gpuPerImageMs) : null,
       };
       const updated = [record, ...readHistory()];
       writeHistory(updated);
@@ -376,6 +393,7 @@ const server = http.createServer(async (req, res) => {
     const mode = url.searchParams.get('mode') === 'gpu' ? 'gpu' : 'cpu';
     const ops = url.searchParams.get('ops') || 'resize,grayscale,gaussian,sobel';
     const size = url.searchParams.get('size') || '1920x1080';
+    const parallel = url.searchParams.get('parallel') === '0' ? '0' : '1';
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -390,6 +408,7 @@ const server = http.createServer(async (req, res) => {
       '--mode', mode,
       '--ops', ops,
       '--size', size,
+      '--parallel', parallel,
     ]);
 
     let buffer = '';

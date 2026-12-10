@@ -10,33 +10,59 @@
   <div id="spaShell" class="spa-shell light-theme">
     <!-- STICKY FULL-BLEED TOP HEADER -->
     <header class="app-header">
-      <div class="header-brand">
-        <div class="header-logo-box">
-          <img src="/logo.jpeg" alt="Parasight Logo" class="header-logo-img" />
-        </div>
-        <div class="header-titles">
-          <div class="header-title-row">
-            <h1 class="header-title">Parasight</h1>
-            <span class="header-badge">CS-424</span>
+      <div class="header-left-group">
+        <div class="header-brand">
+          <div class="header-logo-box">
+            <img src="/logo.jpeg" alt="Parasight Logo" class="header-logo-img" />
           </div>
-          <span class="header-sub">Parallel GPU Image Processing</span>
+          <div class="header-titles">
+            <div class="header-title-row">
+              <h1 class="header-title">Parasight</h1>
+              <span class="header-badge">CS-424</span>
+            </div>
+            <span class="header-sub">Parallel GPU Image Processing</span>
+          </div>
+        </div>
+
+        <div class="header-divider-v"></div>
+
+        <div class="header-toggles-group">
+          <!-- Toggle 1: CPU / GPU -->
+          <div id="deviceToggle" class="header-seg-toggle" role="group" aria-label="Execution Processor">
+            <button type="button" class="seg-toggle-btn" data-device="cpu">CPU</button>
+            <button type="button" class="seg-toggle-btn active" data-device="gpu">GPU</button>
+          </div>
+
+          <!-- Toggle 2: Integrated / CUDA (Only active when GPU is selected) -->
+          <div id="engineToggle" class="header-seg-toggle" role="group" aria-label="GPU Architecture">
+            <button type="button" class="seg-toggle-btn active" data-engine="integrated" title="WebGL2 Shaders on Integrated GPU">
+              <span class="engine-dot"></span>
+              <span>Integrated</span>
+            </button>
+            <button type="button" class="seg-toggle-btn" data-engine="nvidia" title="PyTorch NVIDIA CUDA">
+              <span class="engine-dot"></span>
+              <span>CUDA</span>
+            </button>
+          </div>
+
+          <!-- Toggle 3: Sequential / Parallel -->
+          <div id="parallelToggle" class="header-seg-toggle" role="group" aria-label="Execution Concurrency">
+            <button type="button" class="seg-toggle-btn" data-parallel="sequential">Sequential</button>
+            <button type="button" class="seg-toggle-btn active" data-parallel="parallel">Parallel</button>
+          </div>
         </div>
       </div>
 
-      <!-- Backend / GPU Architecture Toggle (Auto-selects NVIDIA CUDA if detected, else Integrated GPU) -->
-      <div id="engineToggle" class="header-engine-toggle" role="group" aria-label="GPU Backend Engine">
-        <button type="button" class="engine-btn active" data-engine="integrated" title="WebGL2 Shaders on Integrated / Laptop GPU">
-          <span class="engine-dot"></span>
-          <span>Integrated GPU</span>
-        </button>
-        <button type="button" class="engine-btn" data-engine="nvidia" title="Python OpenCV C++ / PyTorch NVIDIA CUDA">
-          <span class="engine-dot"></span>
-          <span>NVIDIA CUDA</span>
-        </button>
-      </div>
-
-      <!-- Right Controls: History + Theme + Team -->
+      <!-- Right Controls: Graphs + History + Theme + Team -->
       <div class="header-actions">
+        <button id="graphsBtn" type="button" class="header-ctrl-btn" title="View Performance Graphs">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 3v18h18"></path>
+            <path d="m7 15 4-4 4 3 5-6"></path>
+          </svg>
+          <span>Graphs</span>
+        </button>
+
         <button id="historyBtn" type="button" class="header-ctrl-btn" title="View Processing History">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
@@ -84,7 +110,7 @@
     </header>
 
     <!-- MAIN SPA WORKSPACE: INPUT (LEFT) & RESULTS (RIGHT) -->
-    <main class="workspace-grid">
+    <main id="workspaceGrid" class="workspace-grid">
       <!-- LEFT PANEL: UPLOADED FOLDER + OPERATIONS + CPU/GPU TOGGLE + PROCESS -->
       <section class="panel-card">
         <div class="panel-top">
@@ -146,11 +172,6 @@
           </div>
 
           <div class="action-bar">
-            <div id="deviceToggle" class="device-toggle" role="group" aria-label="Execution Processor">
-              <button type="button" class="device-btn" data-device="cpu">CPU</button>
-              <button type="button" class="device-btn active" data-device="gpu">GPU</button>
-            </div>
-
             <button id="processBtn" type="button" class="btn-process" disabled>
               <span id="processBtnText">Process</span>
             </button>
@@ -237,28 +258,125 @@
         </div>
       </section>
     </main>
-  </div>
 
-  <!-- PROCESSING HISTORY POPUP MODAL -->
-  <div id="historyModalBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="historyModalTitle">
-    <div class="history-modal">
-      <div class="modal-header">
-        <div>
-          <h3 id="historyModalTitle" class="modal-title">Processing History</h3>
-          <p class="modal-subtitle">Detailed log of folders processed across CPU, Integrated GPU, and NVIDIA CUDA</p>
-        </div>
-        <div class="modal-header-actions">
-          <button id="clearHistoryBtn" type="button" class="btn-secondary">Clear History</button>
-          <button id="closeHistoryBtn" type="button" class="header-ctrl-btn icon-only" title="Close">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <line x1="18" y1="6" x2="6" y2="18"></line>
-              <line x1="6" y1="6" x2="18" y2="18"></line>
+    <!-- FULL-PAGE SPA HISTORY VIEW -->
+    <section id="historyPage" class="history-page" style="display:none;" aria-label="Processing History">
+      <div class="history-page-header">
+        <div class="history-page-title-group">
+          <button id="backToWorkspaceBtn" type="button" class="btn-back">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 18 9 12 15 6"></polyline>
             </svg>
+            <span>Back</span>
           </button>
+          <div>
+            <h2 class="history-page-title">Processing History</h2>
+            <p class="history-page-sub">Complete record of folder benchmarks across CPU, Integrated GPU, and NVIDIA CUDA</p>
+          </div>
+        </div>
+
+        <div class="history-summary-strip">
+          <div class="hs-pill">
+            <span class="hs-k">Total Runs</span>
+            <span id="histStatRuns" class="hs-v">0</span>
+          </div>
+          <div class="hs-pill">
+            <span class="hs-k">Images Processed</span>
+            <span id="histStatImages" class="hs-v">0</span>
+          </div>
+          <div class="hs-pill accent">
+            <span class="hs-k">Best Speedup</span>
+            <span id="histStatSpeedup" class="hs-v">—</span>
+          </div>
+          <div class="hs-pill">
+            <span class="hs-k">Peak Throughput</span>
+            <span id="histStatFps" class="hs-v">—</span>
+          </div>
+          <button id="clearHistoryBtn" type="button" class="btn-secondary">Clear History</button>
         </div>
       </div>
-      <div id="historyList" class="modal-body"></div>
-    </div>
+
+      <div id="historyList" class="history-page-list"></div>
+    </section>
+
+    <!-- FULL-PAGE PERFORMANCE GRAPHS VIEW -->
+    <section id="graphsPage" class="history-page" style="display:none;" aria-label="Performance Graphs">
+      <div class="history-page-header">
+        <div class="history-page-title-group">
+          <button id="backFromGraphsBtn" type="button" class="btn-back">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 18 9 12 15 6"></polyline>
+            </svg>
+            <span>Back</span>
+          </button>
+          <div>
+            <h2 class="history-page-title">Performance Graphs</h2>
+            <p class="history-page-sub">Per-image execution latency and real CPU vs GPU comparative analytics</p>
+          </div>
+        </div>
+
+        <div class="graphs-controls">
+          <select id="graphRunSelect" class="chart-select" title="Select Benchmark Run"></select>
+          <div id="graphScaleToggle" class="seg-toggle" title="Y-Axis Scale">
+            <button type="button" class="seg-toggle-btn active" data-scale="linear">Linear</button>
+            <button type="button" class="seg-toggle-btn" data-scale="log">Log</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="graphsKpiRow" class="graphs-kpi-row">
+        <div class="hs-pill">
+          <span class="hs-k">Run Mode</span>
+          <span id="graphStatMode" class="hs-v">—</span>
+        </div>
+        <div class="hs-pill">
+          <span class="hs-k">Latency / Image</span>
+          <span id="graphStatLatency" class="hs-v">—</span>
+        </div>
+        <div class="hs-pill">
+          <span class="hs-k">Throughput</span>
+          <span id="graphStatThroughput" class="hs-v">—</span>
+        </div>
+        <div class="hs-pill accent">
+          <span class="hs-k">Comparison / Scope</span>
+          <span id="graphStatCompare" class="hs-v">—</span>
+        </div>
+      </div>
+
+      <div id="graphsEmptyState" class="history-empty" style="display:none;">
+        No processed runs recorded yet. Click <strong>Back</strong>, upload a folder, and click <strong>Process</strong> or <strong>Process Both</strong> to record real benchmark graphs.
+      </div>
+
+      <div id="graphsGrid" class="graphs-grid">
+        <div class="chart-card">
+          <div class="chart-card-head">
+            <div>
+              <h3 class="chart-card-title">Time Taken Per Image (ms)</h3>
+              <p id="perImageChartSub" class="chart-card-sub">Execution latency across frames</p>
+            </div>
+            <div id="perImageLegend" class="chart-legend"></div>
+          </div>
+          <div class="chart-canvas-wrap">
+            <canvas id="perImageChartCanvas"></canvas>
+          </div>
+        </div>
+
+        <div class="chart-card">
+          <div class="chart-card-head">
+            <div>
+              <h3 id="comparisonChartTitle" class="chart-card-title">CPU vs GPU Breakdown</h3>
+              <p id="comparisonChartSub" class="chart-card-sub">Comparative performance metrics</p>
+            </div>
+            <div id="comparisonLegend" class="chart-legend"></div>
+          </div>
+          <div class="chart-canvas-wrap">
+            <canvas id="comparisonChartCanvas"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <div id="graphsTooltip" class="chart-tooltip" style="display:none;"></div>
+    </section>
   </div>
 
   <script src="/app.js"></script>

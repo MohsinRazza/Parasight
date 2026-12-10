@@ -254,17 +254,114 @@ class WebGLImageProcessor {
       [activeRead, nextWrite] = [nextWrite, activeRead];
     }
 
-    gl.finish();
-    const elapsedMs = performance.now() - t0;
-
     let rgba = null;
     if (readOutput) {
       rgba = new Uint8Array(dstW * dstH * 4);
       gl.bindFramebuffer(gl.FRAMEBUFFER, activeRead.fbo);
       gl.readPixels(0, 0, dstW, dstH, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    } else {
+      gl.finish();
     }
+    const elapsedMs = performance.now() - t0;
 
     return { elapsedMs, rgba, width: dstW, height: dstH };
+  }
+
+  ensureBatchSlots(count, w, h) {
+    const gl = this.gl;
+    if (!this.batchSlots) this.batchSlots = [];
+    while (this.batchSlots.length < count) {
+      this.batchSlots.push({
+        srcTex: gl.createTexture(),
+        ping: null,
+        pong: null,
+        w: 0,
+        h: 0,
+      });
+    }
+    for (let i = 0; i < count; i++) {
+      const slot = this.batchSlots[i];
+      if (slot.w === w && slot.h === h && slot.ping && slot.pong) continue;
+      if (slot.ping) {
+        gl.deleteTexture(slot.ping.tex);
+        gl.deleteFramebuffer(slot.ping.fbo);
+      }
+      if (slot.pong) {
+        gl.deleteTexture(slot.pong.tex);
+        gl.deleteFramebuffer(slot.pong.fbo);
+      }
+      slot.ping = this.createTarget(w, h);
+      slot.pong = this.createTarget(w, h);
+      slot.w = w;
+      slot.h = h;
+    }
+  }
+
+  processBitmapBatch(items, ops) {
+    const gl = this.gl;
+    const count = items.length;
+    if (!count) return { elapsedMs: 0, results: [] };
+
+    const firstW = items[0].dstW;
+    const firstH = items[0].dstH;
+    const uniformSize = items.every((it) => it.dstW === firstW && it.dstH === firstH);
+    if (!uniformSize) {
+      let elapsedMs = 0;
+      const results = items.map((it) => {
+        const res = this.processBitmap(it.bitmap, it.dstW, it.dstH, ops, it.readOutput);
+        elapsedMs += res.elapsedMs;
+        return { rgba: res.rgba, width: res.width, height: res.height };
+      });
+      return { elapsedMs, results };
+    }
+
+    this.ensureBatchSlots(count, firstW, firstH);
+    const activeOutputs = new Array(count);
+
+    const t0 = performance.now();
+    for (let i = 0; i < count; i++) {
+      const { bitmap } = items[i];
+      const slot = this.batchSlots[i];
+
+      gl.bindTexture(gl.TEXTURE_2D, slot.srcTex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+      this.drawPass('resize', slot.srcTex, slot.ping.fbo, firstW, firstH);
+      let activeRead = slot.ping;
+      let nextWrite = slot.pong;
+
+      if (ops.grayscale) {
+        this.drawPass('grayscale', activeRead.tex, nextWrite.fbo, firstW, firstH);
+        [activeRead, nextWrite] = [nextWrite, activeRead];
+      }
+      if (ops.gaussian) {
+        this.drawPass('gaussian', activeRead.tex, nextWrite.fbo, firstW, firstH);
+        [activeRead, nextWrite] = [nextWrite, activeRead];
+      }
+      if (ops.sobel) {
+        this.drawPass('sobel', activeRead.tex, nextWrite.fbo, firstW, firstH);
+        [activeRead, nextWrite] = [nextWrite, activeRead];
+      }
+      activeOutputs[i] = activeRead;
+    }
+
+    // Single GPU sync barrier + timed readback (when requested) for the batch
+    gl.finish();
+    const results = items.map((it, i) => {
+      if (!it.readOutput) return { rgba: null, width: firstW, height: firstH };
+      const rgba = new Uint8Array(firstW * firstH * 4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, activeOutputs[i].fbo);
+      gl.readPixels(0, 0, firstW, firstH, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      return { rgba, width: firstW, height: firstH };
+    });
+    const elapsedMs = performance.now() - t0;
+
+    return { elapsedMs, results };
   }
 }
 
@@ -338,9 +435,13 @@ function buildZipBlob(entries) {
 // APPLICATION STATE
 // -------------------------------------------------------------
 const MAX_CACHED_PREVIEWS = 40;
+const PREFS_STORAGE_KEY = 'parasight_prefs_v1';
 
 const state = {
   isDark: false,
+  activePage: 'workspace', // 'workspace' | 'history' | 'graphs'
+  selectedGraphRunId: null,
+  graphScale: 'linear', // 'linear' | 'log'
   engine: 'integrated', // 'integrated' | 'nvidia'
   systemInfo: {
     cpuModel: 'Host CPU',
@@ -364,6 +465,7 @@ const state = {
   },
   targetPreset: '1920x1080',
   device: 'gpu', // 'cpu' | 'gpu'
+  parallelMode: 'parallel', // 'sequential' | 'parallel'
 
   isProcessing: false,
   cancelRequested: false,
@@ -375,6 +477,52 @@ const state = {
   resultRunMeta: null,    // { engine, mode, ops, targetPreset, count, totalMs, sessionId, deviceName }
   history: [],
 };
+
+function loadSavedPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return;
+    const prefs = JSON.parse(raw);
+    if (prefs.operations && typeof prefs.operations === 'object') {
+      ['resize', 'grayscale', 'gaussian', 'sobel'].forEach((k) => {
+        if (typeof prefs.operations[k] === 'boolean') {
+          state.operations[k] = prefs.operations[k];
+        }
+      });
+    }
+    if (typeof prefs.targetPreset === 'string') {
+      state.targetPreset = prefs.targetPreset;
+    }
+    if (prefs.device === 'cpu' || prefs.device === 'gpu') {
+      state.device = prefs.device;
+    }
+    if (prefs.parallelMode === 'sequential' || prefs.parallelMode === 'parallel') {
+      state.parallelMode = prefs.parallelMode;
+    }
+    if (typeof prefs.isDark === 'boolean') {
+      state.isDark = prefs.isDark;
+    }
+  } catch {
+    // Ignore storage read failures
+  }
+}
+
+function savePrefs() {
+  try {
+    localStorage.setItem(
+      PREFS_STORAGE_KEY,
+      JSON.stringify({
+        operations: state.operations,
+        targetPreset: state.targetPreset,
+        device: state.device,
+        parallelMode: state.parallelMode,
+        isDark: state.isDark,
+      })
+    );
+  } catch {
+    // Ignore storage write failures
+  }
+}
 
 const gpuProcessor = new WebGLImageProcessor();
 const decodeCanvas = document.createElement('canvas');
@@ -582,10 +730,18 @@ function resetResultsUI() {
   $('metricCompareSub').textContent = 'Use Process Both';
 }
 
-function updateEngineToggleUI() {
-  document.querySelectorAll('.engine-btn').forEach((btn) => {
+function updateHeaderTogglesUI() {
+  document.querySelectorAll('#deviceToggle .seg-toggle-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.device === state.device);
+  });
+  document.querySelectorAll('#engineToggle .seg-toggle-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.engine === state.engine);
   });
+  document.querySelectorAll('#parallelToggle .seg-toggle-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.parallel === state.parallelMode);
+  });
+  // Integrated/CUDA toggle is only applicable when GPU is selected
+  $('engineToggle').classList.toggle('is-disabled', state.device !== 'gpu');
 }
 
 function updateOperationUI() {
@@ -652,19 +808,21 @@ async function ensurePythonSessionUploaded() {
   return sessionId;
 }
 
-async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot) {
+async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot, isParallel) {
   const total = state.files.length;
   const sessionId = await ensurePythonSessionUploaded();
   if (state.cancelRequested) return null;
 
+  const execLabel = isParallel ? 'Parallel' : 'Sequential';
   $('progressFill').style.width = '0%';
-  $('progressText').textContent = `Running Python (${activeMode.toUpperCase()}): 0 / ${total}`;
+  $('progressText').textContent = `Running Python (${activeMode.toUpperCase()} · ${execLabel}): 0 / ${total}`;
 
   const opsList = Object.entries(opsSnapshot).filter(([, v]) => v).map(([k]) => k).join(',');
   const sizeArg = opsSnapshot.resize ? targetPresetSnapshot : 'original';
+  const tWallStart = performance.now();
 
   return new Promise((resolve, reject) => {
-    const sseUrl = `/api/python/process?sessionId=${encodeURIComponent(sessionId)}&mode=${activeMode}&ops=${encodeURIComponent(opsList)}&size=${encodeURIComponent(sizeArg)}`;
+    const sseUrl = `/api/python/process?sessionId=${encodeURIComponent(sessionId)}&mode=${activeMode}&ops=${encodeURIComponent(opsList)}&size=${encodeURIComponent(sizeArg)}&parallel=${isParallel ? '1' : '0'}`;
     const es = new EventSource(sseUrl);
     state.activeEventSource = es;
 
@@ -673,14 +831,16 @@ async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot) 
       if (msg.type === 'progress') {
         const pct = Math.round((msg.done / msg.total) * 100);
         $('progressFill').style.width = `${pct}%`;
-        $('progressText').textContent = `Processing via Python (${activeMode.toUpperCase()}): ${msg.done} / ${msg.total}`;
+        $('progressText').textContent = `Processing Python (${activeMode.toUpperCase()} · ${execLabel}): ${msg.done} / ${msg.total}`;
       } else if (msg.type === 'done') {
         es.close();
         state.activeEventSource = null;
         resolve({
           count: msg.count,
           totalMs: msg.totalMs,
+          wallMs: performance.now() - tWallStart,
           deviceName: msg.deviceName,
+          perImageMs: Array.isArray(msg.perImageMs) ? msg.perImageMs : [],
           sessionId,
         });
       } else if (msg.type === 'error') {
@@ -702,70 +862,289 @@ async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot) 
   });
 }
 
-async function runIntegratedPipeline(activeMode, opsSnapshot) {
+function runWorkerTask(worker, rgbaBuffer, srcW, srcH, dstW, dstH, operations) {
+  return new Promise((resolve, reject) => {
+    worker.onmessage = (e) => {
+      if (e.data.type === 'done') {
+        resolve({
+          rgba: new Uint8ClampedArray(e.data.rgba),
+          width: e.data.width,
+          height: e.data.height,
+          elapsedMs: e.data.totalMs,
+        });
+      }
+    };
+    worker.onerror = (err) => reject(err);
+    worker.postMessage(
+      { rgba: rgbaBuffer, srcW, srcH, dstW, dstH, operations, iterations: 1 },
+      [rgbaBuffer]
+    );
+  });
+}
+
+async function runIntegratedPipeline(activeMode, opsSnapshot, isParallel) {
   const total = state.files.length;
+  const previewIdx = Math.max(0, Math.min(state.inputIndex, total - 1));
+  const tWallStart = performance.now();
   let accumulatedMs = 0;
   let processedCount = 0;
   let lastDims = { w: 0, h: 0 };
+  const perImageMs = [];
 
-  for (let i = 0; i < total; i++) {
-    if (state.cancelRequested) break;
+  if (activeMode === 'gpu') {
+    const DECODE_CHUNK = 16;
 
-    const file = state.files[i];
-    const bitmap = await createImageBitmap(file);
-    const { w: dstW, h: dstH } = getTargetDimensions(bitmap.width, bitmap.height);
-    lastDims = { w: dstW, h: dstH };
+    if (!isParallel) {
+      // Sequential GPU: 1 image at a time with per-image gl.finish() sync barrier
+      for (let start = 0; start < total; start += DECODE_CHUNK) {
+        if (state.cancelRequested) break;
+        const slice = state.files.slice(start, start + DECODE_CHUNK);
+        const bitmaps = await Promise.all(slice.map((f) => createImageBitmap(f)));
 
-    const shouldKeepPreview = i < MAX_CACHED_PREVIEWS || i === state.inputIndex;
+        for (let offset = 0; offset < bitmaps.length; offset++) {
+          if (state.cancelRequested) {
+            bitmaps.slice(offset).forEach((b) => b.close());
+            break;
+          }
+          const idx = start + offset;
+          const bitmap = bitmaps[offset];
+          const { w: dstW, h: dstH } = getTargetDimensions(bitmap.width, bitmap.height);
+          lastDims = { w: dstW, h: dstH };
+          const readOutput = idx === previewIdx;
 
-    if (activeMode === 'gpu') {
-      const res = gpuProcessor.processBitmap(bitmap, dstW, dstH, opsSnapshot, shouldKeepPreview);
-      accumulatedMs += res.elapsedMs;
-      if (shouldKeepPreview && res.rgba) {
-        cacheResultPreview(i, { rgba: res.rgba, width: res.width, height: res.height });
+          const res = gpuProcessor.processBitmap(bitmap, dstW, dstH, opsSnapshot, readOutput);
+          accumulatedMs += res.elapsedMs;
+          perImageMs.push(+res.elapsedMs.toFixed(3));
+          if (readOutput && res.rgba) {
+            cacheResultPreview(idx, { rgba: res.rgba, width: res.width, height: res.height });
+          }
+          bitmap.close();
+          processedCount = idx + 1;
+        }
+
+        const pct = Math.round((processedCount / total) * 100);
+        $('progressFill').style.width = `${pct}%`;
+        $('progressText').textContent = `Processing GPU (Sequential): ${processedCount} / ${total}`;
+        await new Promise((r) => setTimeout(r, 0));
       }
-    } else {
-      decodeCanvas.width = bitmap.width;
-      decodeCanvas.height = bitmap.height;
-      decodeCtx.drawImage(bitmap, 0, 0);
-      const imgData = decodeCtx.getImageData(0, 0, bitmap.width, bitmap.height);
-      const res = await runCpuWorkerImage(
-        imgData.data.buffer,
-        bitmap.width,
-        bitmap.height,
-        dstW,
-        dstH,
-        opsSnapshot
-      );
-      accumulatedMs += res.elapsedMs;
-      if (shouldKeepPreview) {
-        cacheResultPreview(i, { rgba: res.rgba, width: res.width, height: res.height });
-      }
+
+      return {
+        count: processedCount,
+        totalMs: accumulatedMs,
+        wallMs: performance.now() - tWallStart,
+        lastDims,
+        perImageMs,
+        deviceName: `${gpuProcessor.renderer} (1-by-1 Sequential)`,
+      };
     }
 
-    bitmap.close();
-    processedCount = i + 1;
+    // Parallel GPU: Pipelined 4-image batches with single gl.finish() per batch
+    const DECODE_CHUNK_PAR = 16;
+    const GPU_BATCH = 4;
+    for (let start = 0; start < total; start += DECODE_CHUNK_PAR) {
+      if (state.cancelRequested) break;
+      const slice = state.files.slice(start, start + DECODE_CHUNK_PAR);
+      const bitmaps = await Promise.all(slice.map((f) => createImageBitmap(f)));
 
-    const pct = Math.round((processedCount / total) * 100);
-    $('progressFill').style.width = `${pct}%`;
-    $('progressText').textContent = `Processing on ${activeMode.toUpperCase()}: ${processedCount} / ${total}`;
+      for (let sub = 0; sub < bitmaps.length; sub += GPU_BATCH) {
+        if (state.cancelRequested) {
+          bitmaps.slice(sub).forEach((b) => b.close());
+          break;
+        }
+        const batchBitmaps = bitmaps.slice(sub, sub + GPU_BATCH);
+        const items = batchBitmaps.map((bitmap, bOffset) => {
+          const idx = start + sub + bOffset;
+          const { w: dstW, h: dstH } = getTargetDimensions(bitmap.width, bitmap.height);
+          lastDims = { w: dstW, h: dstH };
+          return {
+            idx,
+            bitmap,
+            dstW,
+            dstH,
+            readOutput: idx === previewIdx,
+          };
+        });
 
-    if (activeMode === 'gpu' && i % 4 === 0) {
+        const batchRes = gpuProcessor.processBitmapBatch(items, opsSnapshot);
+        accumulatedMs += batchRes.elapsedMs;
+        const perBatchItemMs = +(batchRes.elapsedMs / Math.max(1, batchBitmaps.length)).toFixed(3);
+        for (let k = 0; k < batchBitmaps.length; k++) {
+          perImageMs.push(perBatchItemMs);
+        }
+
+        items.forEach((it, bIdx) => {
+          const out = batchRes.results[bIdx];
+          if (it.readOutput && out?.rgba) {
+            cacheResultPreview(it.idx, { rgba: out.rgba, width: out.width, height: out.height });
+          }
+          it.bitmap.close();
+        });
+        processedCount = start + sub + batchBitmaps.length;
+      }
+
+      const pct = Math.round((processedCount / total) * 100);
+      $('progressFill').style.width = `${pct}%`;
+      $('progressText').textContent = `Processing GPU (Parallel): ${processedCount} / ${total}`;
       await new Promise((r) => setTimeout(r, 0));
     }
+
+    return {
+      count: processedCount,
+      totalMs: accumulatedMs,
+      wallMs: performance.now() - tWallStart,
+      lastDims,
+      perImageMs,
+      deviceName: `${gpuProcessor.renderer} (Batched Parallel)`,
+    };
+  }
+
+  // CPU Mode
+  if (!isParallel) {
+    // Sequential CPU: 1 single-threaded Web Worker processing 1 image at a time
+    const CHUNK = 16;
+    for (let start = 0; start < total; start += CHUNK) {
+      if (state.cancelRequested) break;
+      const slice = state.files.slice(start, start + CHUNK);
+      const bitmaps = await Promise.all(slice.map((f) => createImageBitmap(f)));
+
+      const decoded = bitmaps.map((bitmap, offset) => {
+        const idx = start + offset;
+        const { w: dstW, h: dstH } = getTargetDimensions(bitmap.width, bitmap.height);
+        lastDims = { w: dstW, h: dstH };
+        decodeCanvas.width = bitmap.width;
+        decodeCanvas.height = bitmap.height;
+        decodeCtx.drawImage(bitmap, 0, 0);
+        const imgData = decodeCtx.getImageData(0, 0, bitmap.width, bitmap.height);
+        bitmap.close();
+        return {
+          idx,
+          buffer: imgData.data.buffer,
+          srcW: decodeCanvas.width,
+          srcH: decodeCanvas.height,
+          dstW,
+          dstH,
+        };
+      });
+
+      for (const item of decoded) {
+        if (state.cancelRequested) break;
+        const res = await runCpuWorkerImage(
+          item.buffer,
+          item.srcW,
+          item.srcH,
+          item.dstW,
+          item.dstH,
+          opsSnapshot
+        );
+        accumulatedMs += res.elapsedMs;
+        perImageMs.push(+res.elapsedMs.toFixed(3));
+        if (item.idx < MAX_CACHED_PREVIEWS || item.idx === previewIdx) {
+          cacheResultPreview(item.idx, { rgba: res.rgba, width: res.width, height: res.height });
+        }
+        processedCount = item.idx + 1;
+
+        const pct = Math.round((processedCount / total) * 100);
+        $('progressFill').style.width = `${pct}%`;
+        $('progressText').textContent = `Processing CPU (Sequential): ${processedCount} / ${total}`;
+      }
+    }
+
+    return {
+      count: processedCount,
+      totalMs: accumulatedMs,
+      wallMs: performance.now() - tWallStart,
+      lastDims,
+      perImageMs,
+      deviceName: `${state.systemInfo.cpuModel} (1-Worker Sequential)`,
+    };
+  }
+
+  // Parallel CPU: Multi-Worker Pool across hardware CPU cores
+  const workerCount = Math.max(2, Math.min(state.systemInfo.cpuCores || 4, 8, total));
+  const pool = Array.from({ length: workerCount }, () => new Worker('/cpu-worker.js'));
+  const chunkSize = workerCount * 2;
+
+  try {
+    for (let start = 0; start < total; start += chunkSize) {
+      if (state.cancelRequested) break;
+      const slice = state.files.slice(start, start + chunkSize);
+      const bitmaps = await Promise.all(slice.map((f) => createImageBitmap(f)));
+
+      const tasks = bitmaps.map((bitmap, offset) => {
+        const idx = start + offset;
+        const { w: dstW, h: dstH } = getTargetDimensions(bitmap.width, bitmap.height);
+        lastDims = { w: dstW, h: dstH };
+        decodeCanvas.width = bitmap.width;
+        decodeCanvas.height = bitmap.height;
+        decodeCtx.drawImage(bitmap, 0, 0);
+        const imgData = decodeCtx.getImageData(0, 0, bitmap.width, bitmap.height);
+        bitmap.close();
+        return {
+          idx,
+          buffer: imgData.data.buffer,
+          srcW: decodeCanvas.width,
+          srcH: decodeCanvas.height,
+          dstW,
+          dstH,
+          keepPreview: idx < MAX_CACHED_PREVIEWS || idx === previewIdx,
+        };
+      });
+
+      let cursor = 0;
+      const workerElapsed = new Array(tasks.length).fill(0);
+      const tStart = performance.now();
+      await Promise.all(
+        pool.map(async (worker) => {
+          while (cursor < tasks.length && !state.cancelRequested) {
+            const localIdx = cursor++;
+            const task = tasks[localIdx];
+            const res = await runWorkerTask(
+              worker,
+              task.buffer,
+              task.srcW,
+              task.srcH,
+              task.dstW,
+              task.dstH,
+              opsSnapshot
+            );
+            workerElapsed[localIdx] = res.elapsedMs;
+            if (task.keepPreview) {
+              cacheResultPreview(task.idx, { rgba: res.rgba, width: res.width, height: res.height });
+            }
+          }
+        })
+      );
+      const chunkMs = performance.now() - tStart;
+      accumulatedMs += chunkMs;
+      const sumWorkerMs = workerElapsed.reduce((a, b) => a + b, 0);
+      const scale = sumWorkerMs > 0 ? chunkMs / sumWorkerMs : 1;
+      for (let k = 0; k < tasks.length; k++) {
+        const val = sumWorkerMs > 0 ? workerElapsed[k] * scale : chunkMs / Math.max(1, tasks.length);
+        perImageMs.push(+val.toFixed(3));
+      }
+
+      processedCount = Math.min(total, start + slice.length);
+      const pct = Math.round((processedCount / total) * 100);
+      $('progressFill').style.width = `${pct}%`;
+      $('progressText').textContent = `Processing CPU (${workerCount}-Core Parallel): ${processedCount} / ${total}`;
+    }
+  } finally {
+    pool.forEach((w) => w.terminate());
   }
 
   return {
     count: processedCount,
     totalMs: accumulatedMs,
+    wallMs: performance.now() - tWallStart,
     lastDims,
-    deviceName: activeMode === 'gpu' ? gpuProcessor.renderer : `${state.systemInfo.cpuModel} (${state.systemInfo.cpuCores} cores)`,
+    perImageMs,
+    deviceName: `${state.systemInfo.cpuModel} (${workerCount}-Worker Parallel)`,
   };
 }
 
-async function runEngineOnce(activeEngine, mode, opsSnapshot, targetPresetSnapshot) {
+async function runEngineOnce(activeEngine, mode, opsSnapshot, targetPresetSnapshot, isParallel) {
   if (activeEngine === 'nvidia') {
-    const summary = await runPythonPipeline(mode, opsSnapshot, targetPresetSnapshot);
+    const summary = await runPythonPipeline(mode, opsSnapshot, targetPresetSnapshot, isParallel);
     if (!summary) return null;
     summary.resLabel = opsSnapshot.resize && targetPresetSnapshot !== 'original'
       ? targetPresetSnapshot.replace('x', '×')
@@ -773,7 +1152,7 @@ async function runEngineOnce(activeEngine, mode, opsSnapshot, targetPresetSnapsh
     return summary;
   }
 
-  const summary = await runIntegratedPipeline(mode, opsSnapshot);
+  const summary = await runIntegratedPipeline(mode, opsSnapshot, isParallel);
   summary.resLabel = `${summary.lastDims.w}×${summary.lastDims.h}`;
   return summary;
 }
@@ -795,14 +1174,21 @@ async function processFolder(runBoth = false) {
     return;
   }
 
-  const needsGpu = runBoth || state.device === 'gpu';
-  if (state.engine === 'nvidia') {
+  const isParallel = state.parallelMode === 'parallel';
+  const execTypeLabel = isParallel ? 'Parallel' : 'Sequential';
+  const activeMode = state.device;
+
+  // When standalone CPU is clicked, engine toggle is disabled so always run Browser CPU
+  const activeEngine = (!runBoth && activeMode === 'cpu') ? 'integrated' : state.engine;
+  const needsGpu = runBoth || activeMode === 'gpu';
+
+  if (activeEngine === 'nvidia') {
     if (!state.systemInfo.pythonReady) {
-      alert('Python OpenCV/PyTorch environment was not detected on this server. Switch header toggle to Integrated GPU.');
+      alert('Python OpenCV/PyTorch environment was not detected on this server. Switch GPU toggle to Integrated.');
       return;
     }
     if (needsGpu && !state.systemInfo.cudaAvailable) {
-      alert('No NVIDIA CUDA GPU detected on this laptop. Switch the header toggle to "Integrated GPU" to run real GPU shaders on your Intel UHD Graphics, or use CPU mode with Process.');
+      alert('No NVIDIA CUDA GPU detected on this machine. Switch the GPU toggle to "Integrated" to run real shaders on your laptop GPU.');
       return;
     }
   } else if (needsGpu && !gpuProcessor.supported) {
@@ -810,8 +1196,6 @@ async function processFolder(runBoth = false) {
     return;
   }
 
-  const activeEngine = state.engine;
-  const activeMode = state.device;
   const opsSnapshot = { ...state.operations };
   const targetPresetSnapshot = state.targetPreset;
 
@@ -830,20 +1214,20 @@ async function processFolder(runBoth = false) {
   $('progressOverlay').style.display = 'flex';
   $('outputEmpty').style.display = 'none';
   $('progressFill').style.width = '0%';
-  $('resultsModePill').textContent = runBoth ? 'Running CPU & GPU...' : `Running ${activeMode.toUpperCase()}...`;
+  $('resultsModePill').textContent = runBoth
+    ? `Running CPU & GPU (${execTypeLabel})...`
+    : `Running ${activeMode.toUpperCase()} (${execTypeLabel})...`;
   $('resultsModePill').className = 'count-pill orange';
 
   try {
     if (runBoth) {
-      // 1. Run CPU Sequential
-      $('resultsModePill').textContent = 'Step 1/2 · Running CPU...';
-      const cpuSummary = await runEngineOnce(activeEngine, 'cpu', opsSnapshot, targetPresetSnapshot);
+      $('resultsModePill').textContent = `Step 1/2 · CPU (${execTypeLabel})...`;
+      const cpuSummary = await runEngineOnce(activeEngine, 'cpu', opsSnapshot, targetPresetSnapshot, isParallel);
       if (!cpuSummary || state.cancelRequested || cpuSummary.count === 0) return;
 
-      // 2. Run GPU Parallel (clears CPU cache so final preview shows GPU output)
       state.resultCache.clear();
-      $('resultsModePill').textContent = 'Step 2/2 · Running GPU...';
-      const gpuSummary = await runEngineOnce(activeEngine, 'gpu', opsSnapshot, targetPresetSnapshot);
+      $('resultsModePill').textContent = `Step 2/2 · GPU (${execTypeLabel})...`;
+      const gpuSummary = await runEngineOnce(activeEngine, 'gpu', opsSnapshot, targetPresetSnapshot, isParallel);
       if (!gpuSummary || state.cancelRequested || gpuSummary.count === 0) return;
 
       const count = gpuSummary.count;
@@ -857,6 +1241,7 @@ async function processFolder(runBoth = false) {
       state.resultRunMeta = {
         engine: activeEngine,
         mode: 'gpu',
+        executionType: execTypeLabel,
         ops: opsSnapshot,
         targetPreset: targetPresetSnapshot,
         count,
@@ -866,7 +1251,7 @@ async function processFolder(runBoth = false) {
         resLabel: gpuSummary.resLabel,
       };
 
-      $('resultsModePill').textContent = 'CPU vs GPU';
+      $('resultsModePill').textContent = `CPU vs GPU · ${execTypeLabel}`;
       $('resultsModePill').className = 'count-pill green';
 
       $('metricCount').textContent = `${count}`;
@@ -888,6 +1273,7 @@ async function processFolder(runBoth = false) {
           folderName: state.folderName || 'Selected Files',
           imageCount: count,
           mode: 'COMPARE',
+          executionType: execTypeLabel,
           engine: engineLabel,
           deviceName: `CPU: ${cpuSummary.deviceName} · GPU: ${gpuSummary.deviceName}`,
           cpuDeviceName: cpuSummary.deviceName,
@@ -898,24 +1284,29 @@ async function processFolder(runBoth = false) {
           cpuTotalMs: cpuSummary.totalMs,
           gpuTotalMs: gpuSummary.totalMs,
           speedup,
+          cpuPerImageMs: cpuSummary.perImageMs || [],
+          gpuPerImageMs: gpuSummary.perImageMs || [],
         }),
       });
       if (resp.ok) {
         const data = await resp.json();
         state.history = data.history || [];
-        renderHistoryModal();
+        state.selectedGraphRunId = state.history[0]?.id ?? null;
+        renderHistoryPage();
+        if (state.activePage === 'graphs') renderGraphsPage();
       }
       return;
     }
 
     // Single-Mode Run (CPU OR GPU — no speedup calculation)
-    const summary = await runEngineOnce(activeEngine, activeMode, opsSnapshot, targetPresetSnapshot);
+    const summary = await runEngineOnce(activeEngine, activeMode, opsSnapshot, targetPresetSnapshot, isParallel);
     if (!summary || summary.count === 0) return;
 
     state.hasResults = true;
     state.resultRunMeta = {
       engine: activeEngine,
       mode: activeMode,
+      executionType: execTypeLabel,
       ops: opsSnapshot,
       targetPreset: targetPresetSnapshot,
       count: summary.count,
@@ -927,19 +1318,21 @@ async function processFolder(runBoth = false) {
 
     const avgMs = summary.totalMs / summary.count;
     const fps = (summary.count * 1000) / Math.max(summary.totalMs, 0.001);
-    const engineLabel = activeEngine === 'nvidia'
-      ? (activeMode === 'gpu' ? 'NVIDIA CUDA' : 'OpenCV C++ (CPU)')
-      : (activeMode === 'gpu' ? 'Integrated GPU' : 'CPU Sequential');
+    const engineLabel = activeMode === 'gpu'
+      ? (activeEngine === 'nvidia' ? 'NVIDIA CUDA' : 'Integrated GPU')
+      : (isParallel ? 'CPU Parallel' : 'CPU Sequential');
 
-    $('resultsModePill').textContent = engineLabel;
+    $('resultsModePill').textContent = `${engineLabel} · ${execTypeLabel}`;
     $('resultsModePill').className = 'count-pill green';
 
     $('metricCount').textContent = `${summary.count}`;
     $('metricRes').textContent = summary.resLabel;
     $('metricTime').textContent = formatDuration(summary.totalMs);
-    $('metricPerImg').textContent = `${avgMs.toFixed(2)} ms / img`;
+    $('metricPerImg').textContent = summary.wallMs
+      ? `${avgMs.toFixed(2)} ms/img · Wall ${formatDuration(summary.wallMs)}`
+      : `${avgMs.toFixed(2)} ms / img`;
     $('metricFps').textContent = `${fps.toFixed(1)} FPS`;
-    $('metricMode').textContent = engineLabel;
+    $('metricMode').textContent = `${engineLabel} · ${execTypeLabel}`;
     $('metricSpeedup').textContent = '—';
     $('metricCompareSub').textContent = 'Single mode run';
 
@@ -953,18 +1346,22 @@ async function processFolder(runBoth = false) {
         folderName: state.folderName || 'Selected Files',
         imageCount: summary.count,
         mode: activeMode.toUpperCase(),
+        executionType: execTypeLabel,
         engine: engineLabel,
         deviceName: summary.deviceName,
         resolution: summary.resLabel,
         operations: getOpsLabels(opsSnapshot),
         totalMs: summary.totalMs,
         speedup: null,
+        perImageMs: summary.perImageMs || [],
       }),
     });
     if (resp.ok) {
       const data = await resp.json();
       state.history = data.history || [];
-      renderHistoryModal();
+      state.selectedGraphRunId = state.history[0]?.id ?? null;
+      renderHistoryPage();
+      if (state.activePage === 'graphs') renderGraphsPage();
     }
   } catch (err) {
     alert(err.message || 'Processing error');
@@ -1070,12 +1467,883 @@ async function saveWholeFolder() {
   }
 }
 
-function renderHistoryModal() {
+function showPage(page) {
+  state.activePage = page;
+  $('workspaceGrid').style.display = page === 'workspace' ? 'grid' : 'none';
+  $('historyPage').style.display = page === 'history' ? 'flex' : 'none';
+  $('graphsPage').style.display = page === 'graphs' ? 'flex' : 'none';
+  $('historyBtn').classList.toggle('active', page === 'history');
+  $('graphsBtn').classList.toggle('active', page === 'graphs');
+  hideGraphTooltip();
+
+  if (page === 'history') {
+    renderHistoryPage();
+  } else if (page === 'graphs') {
+    renderGraphsPage();
+  }
+}
+
+function openHistoryPage() {
+  showPage('history');
+}
+
+function closeHistoryPage() {
+  showPage('workspace');
+}
+
+function openGraphsPage() {
+  showPage('graphs');
+}
+
+function closeGraphsPage() {
+  showPage('workspace');
+}
+
+function applyThemeUI() {
+  $('spaShell').classList.toggle('dark-theme', state.isDark);
+  $('iconMoon').style.display = state.isDark ? 'none' : 'block';
+  $('iconSun').style.display = state.isDark ? 'block' : 'none';
+  if (state.activePage === 'graphs') {
+    renderGraphsPage();
+  }
+}
+
+// -------------------------------------------------------------
+// PERFORMANCE GRAPHS (PURE HiDPI CANVAS RENDERER)
+// -------------------------------------------------------------
+const chartHitMaps = {
+  perImage: null,
+  comparison: null,
+  activeRun: null,
+  hoverIdx: null,
+};
+
+function hideGraphTooltip() {
+  const tip = $('graphsTooltip');
+  if (tip) tip.style.display = 'none';
+  if (chartHitMaps.hoverIdx !== null && chartHitMaps.activeRun) {
+    chartHitMaps.hoverIdx = null;
+    drawPerImageChart(chartHitMaps.activeRun, null);
+  }
+}
+
+function getChartTheme() {
+  const styles = getComputedStyle($('spaShell'));
+  return {
+    textPrimary: styles.getPropertyValue('--text-primary').trim() || '#1C1E21',
+    textSecondary: styles.getPropertyValue('--text-secondary').trim() || '#6E7278',
+    textMuted: styles.getPropertyValue('--text-muted').trim() || '#9EA2A8',
+    borderColor: styles.getPropertyValue('--border-color').trim() || '#EAE9E2',
+    borderSubtle: styles.getPropertyValue('--border-subtle').trim() || '#F0EFEA',
+    borderMedium: styles.getPropertyValue('--border-hover').trim() || '#D4D3CC',
+    bgCard: styles.getPropertyValue('--bg-card').trim() || '#FFFFFF',
+    bgSubtle: styles.getPropertyValue('--bg-subtle').trim() || '#F9F9F7',
+    cpu: '#3B82F6',
+    cpuFill: state.isDark ? 'rgba(59, 130, 246, 0.22)' : 'rgba(59, 130, 246, 0.14)',
+    gpu: '#E88338',
+    gpuFill: state.isDark ? 'rgba(232, 131, 56, 0.24)' : 'rgba(232, 131, 56, 0.16)',
+  };
+}
+
+function setupHiDpiCanvas(canvas) {
+  const wrap = canvas.parentElement;
+  const rect = wrap.getBoundingClientRect();
+  const width = Math.max(240, Math.floor(rect.width));
+  const height = Math.max(180, Math.floor(rect.height));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  return { ctx, width, height };
+}
+
+function normalizeRunRecord(raw) {
+  const folderName = raw.folderName || raw.fileName || 'Folder';
+  const imageCount = Math.max(1, Number(raw.imageCount || raw.iterations || 1));
+  const mode = String(
+    raw.mode || (raw.gpuMs > 0 && raw.cpuMs > 0 ? 'COMPARE' : raw.gpuMs > 0 ? 'GPU' : 'CPU')
+  ).toUpperCase();
+  const isCompare = mode === 'COMPARE';
+  const execType = raw.executionType || 'Parallel';
+  const engine = raw.engine || (mode === 'GPU' ? 'Integrated GPU' : 'CPU Sequential');
+
+  const cpuTotalMs = isCompare ? Number(raw.cpuTotalMs ?? raw.cpuMs ?? 0) : (mode === 'CPU' ? Number(raw.totalMs ?? raw.cpuMs ?? 0) : null);
+  const gpuTotalMs = isCompare ? Number(raw.gpuTotalMs ?? raw.gpuMs ?? 0) : (mode === 'GPU' ? Number(raw.totalMs ?? raw.gpuMs ?? 0) : null);
+  const totalMs = Number(raw.totalMs ?? gpuTotalMs ?? cpuTotalMs ?? 0);
+
+  const cpuMsPerImg = cpuTotalMs !== null ? Number(raw.cpuMsPerImg ?? (cpuTotalMs / imageCount)) : null;
+  const gpuMsPerImg = gpuTotalMs !== null ? Number(raw.gpuMsPerImg ?? (gpuTotalMs / imageCount)) : null;
+  const msPerImg = Number(raw.msPerImg ?? (totalMs / imageCount));
+
+  const cpuFps = cpuTotalMs !== null ? Number(raw.cpuFps ?? ((imageCount * 1000) / Math.max(0.001, cpuTotalMs))) : null;
+  const gpuFps = gpuTotalMs !== null ? Number(raw.gpuFps ?? ((imageCount * 1000) / Math.max(0.001, gpuTotalMs))) : null;
+  const fps = Number(raw.fps ?? ((imageCount * 1000) / Math.max(0.001, totalMs)));
+  const speedup = isCompare && cpuTotalMs && gpuTotalMs ? Number(raw.speedup ?? (cpuTotalMs / gpuTotalMs)) : null;
+
+  return {
+    raw,
+    id: raw.id,
+    folderName,
+    imageCount,
+    mode,
+    isCompare,
+    execType,
+    engine,
+    totalMs,
+    msPerImg,
+    fps,
+    cpuTotalMs,
+    gpuTotalMs,
+    cpuMsPerImg,
+    gpuMsPerImg,
+    cpuFps,
+    gpuFps,
+    speedup,
+    perImageMs: Array.isArray(raw.perImageMs) && raw.perImageMs.length ? raw.perImageMs : null,
+    cpuPerImageMs: Array.isArray(raw.cpuPerImageMs) && raw.cpuPerImageMs.length ? raw.cpuPerImageMs : null,
+    gpuPerImageMs: Array.isArray(raw.gpuPerImageMs) && raw.gpuPerImageMs.length ? raw.gpuPerImageMs : null,
+  };
+}
+
+function niceUpperBound(maxVal) {
+  if (!Number.isFinite(maxVal) || maxVal <= 0) return 1;
+  const mag = Math.pow(10, Math.floor(Math.log10(maxVal)));
+  const norm = maxVal / mag;
+  if (norm <= 1.2) return 1.2 * mag;
+  if (norm <= 1.5) return 1.5 * mag;
+  if (norm <= 2) return 2 * mag;
+  if (norm <= 2.5) return 2.5 * mag;
+  if (norm <= 3) return 3 * mag;
+  if (norm <= 5) return 5 * mag;
+  if (norm <= 8) return 8 * mag;
+  return 10 * mag;
+}
+
+function formatAxisMs(v) {
+  if (v === 0) return '0';
+  if (v >= 100) return `${Math.round(v)}`;
+  if (v >= 10) return v.toFixed(1);
+  if (v >= 1) return v.toFixed(2);
+  return v.toFixed(2);
+}
+
+function renderGraphsPage() {
+  const select = $('graphRunSelect');
+  const kpiRow = $('graphsKpiRow');
+  const grid = $('graphsGrid');
+  const empty = $('graphsEmptyState');
+  chartHitMaps.hoverIdx = null;
+  const tip = $('graphsTooltip');
+  if (tip) tip.style.display = 'none';
+
+  if (!state.history.length) {
+    select.innerHTML = '<option value="">No runs recorded</option>';
+    select.disabled = true;
+    kpiRow.style.display = 'none';
+    grid.style.display = 'none';
+    empty.style.display = 'block';
+    chartHitMaps.perImage = null;
+    chartHitMaps.comparison = null;
+    chartHitMaps.activeRun = null;
+    return;
+  }
+
+  select.disabled = false;
+  kpiRow.style.display = 'grid';
+  grid.style.display = 'grid';
+  empty.style.display = 'none';
+
+  // Ensure selectedGraphRunId points to a valid record (default to latest run)
+  if (!state.history.some((h) => String(h.id) === String(state.selectedGraphRunId))) {
+    state.selectedGraphRunId = state.history[0].id;
+  }
+
+  select.innerHTML = state.history
+    .map((h, idx) => {
+      const r = normalizeRunRecord(h);
+      const t = new Date(h.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const tag = r.isCompare ? 'CPU vs GPU' : `${r.mode} · ${r.execType}`;
+      const label = `${idx === 0 ? 'Latest · ' : ''}${r.folderName} (${r.imageCount} imgs · ${tag} · ${t})`;
+      const sel = String(h.id) === String(state.selectedGraphRunId) ? 'selected' : '';
+      return `<option value="${escapeHtml(h.id)}" ${sel}>${escapeHtml(label)}</option>`;
+    })
+    .join('');
+
+  document.querySelectorAll('#graphScaleToggle .seg-toggle-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.scale === state.graphScale);
+  });
+
+  const selectedRaw = state.history.find((h) => String(h.id) === String(state.selectedGraphRunId)) || state.history[0];
+  const run = normalizeRunRecord(selectedRaw);
+  chartHitMaps.activeRun = run;
+
+  // Update KPI strip for single vs compare runs
+  if (run.isCompare) {
+    $('graphStatMode').textContent = `Compare (${run.execType})`;
+    $('graphStatLatency').textContent = `${run.gpuMsPerImg.toFixed(2)} vs ${run.cpuMsPerImg.toFixed(2)} ms`;
+    $('graphStatThroughput').textContent = `${run.gpuFps.toFixed(1)} vs ${run.cpuFps.toFixed(1)} FPS`;
+    $('graphStatCompare').textContent = run.speedup ? `${run.speedup.toFixed(2)}× GPU Speedup` : 'CPU vs GPU';
+  } else {
+    $('graphStatMode').textContent = `${run.mode} · ${run.execType}`;
+    $('graphStatLatency').textContent = `${run.msPerImg.toFixed(2)} ms / img`;
+    $('graphStatThroughput').textContent = `${run.fps.toFixed(1)} FPS`;
+    $('graphStatCompare').textContent = `${run.imageCount} imgs (${run.raw.resolution || 'Original'})`;
+  }
+
+  drawPerImageChart(run, null);
+  drawComparisonChart(run);
+}
+
+function drawPerImageChart(run, hoverSampleIdx = null) {
+  const canvas = $('perImageChartCanvas');
+  const { ctx, width, height } = setupHiDpiCanvas(canvas);
+  const theme = getChartTheme();
+  const isLog = state.graphScale === 'log';
+
+  const seriesList = [];
+  if (run.isCompare) {
+    if (run.cpuPerImageMs) {
+      seriesList.push({
+        key: 'cpu',
+        label: `CPU · ${run.cpuMsPerImg.toFixed(2)} ms avg`,
+        color: theme.cpu,
+        fill: theme.cpuFill,
+        values: run.cpuPerImageMs,
+        avg: run.cpuMsPerImg,
+      });
+    }
+    if (run.gpuPerImageMs) {
+      seriesList.push({
+        key: 'gpu',
+        label: `GPU · ${run.gpuMsPerImg.toFixed(2)} ms avg`,
+        color: theme.gpu,
+        fill: theme.gpuFill,
+        values: run.gpuPerImageMs,
+        avg: run.gpuMsPerImg,
+      });
+    }
+  } else if (run.perImageMs) {
+    const isGpu = run.mode === 'GPU';
+    const peak = Math.max(...run.perImageMs);
+    seriesList.push({
+      key: isGpu ? 'gpu' : 'cpu',
+      label: `${run.mode} ${run.execType} · ${run.msPerImg.toFixed(2)} ms avg · ${peak.toFixed(2)} ms max`,
+      color: isGpu ? theme.gpu : theme.cpu,
+      fill: isGpu ? theme.gpuFill : theme.cpuFill,
+      values: run.perImageMs,
+      avg: run.msPerImg,
+    });
+  }
+
+  $('perImageChartSub').textContent = run.isCompare
+    ? `${run.folderName} · ${run.imageCount} images (${run.execType}, ${isLog ? 'Log' : 'Linear'} scale)`
+    : `${run.folderName} · ${run.imageCount} images on ${run.engine} (${run.execType})`;
+
+  $('perImageLegend').innerHTML = seriesList.length
+    ? seriesList
+        .map(
+          (s) =>
+            `<span class="chart-legend-item"><span class="chart-swatch" style="background:${s.color};"></span>${escapeHtml(s.label)}</span>`
+        )
+        .join('')
+    : '<span class="chart-legend-item">Trace not saved on older run</span>';
+
+  if (!seriesList.length) {
+    ctx.fillStyle = theme.textMuted;
+    ctx.font = '700 13.5px "Plus Jakarta Sans", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('Per-image timing trace was not saved for this older run.', width / 2, height / 2 - 12);
+    ctx.font = '500 12px "Plus Jakarta Sans", sans-serif';
+    ctx.fillText(
+      `Recorded average: ${run.isCompare ? `CPU ${run.cpuMsPerImg.toFixed(2)} ms · GPU ${run.gpuMsPerImg.toFixed(2)} ms` : `${run.msPerImg.toFixed(2)} ms / img`}`,
+      width / 2,
+      height / 2 + 12
+    );
+    chartHitMaps.perImage = null;
+    return;
+  }
+
+  const pointCount = Math.max(...seriesList.map((s) => s.values.length));
+  const allVals = seriesList.flatMap((s) => s.values);
+  const rawMax = Math.max(...allVals, 0.05);
+  const rawMinPositive = Math.min(...allVals.filter((v) => v > 0), 0.05);
+
+  const pad = { top: 18, right: 22, bottom: 34, left: 60 };
+  const plotW = Math.max(40, width - pad.left - pad.right);
+  const plotH = Math.max(40, height - pad.top - pad.bottom);
+
+  let yMinLog = 0;
+  let yMaxLog = 1;
+  let yMaxLin = 1;
+  const ticks = [];
+
+  if (isLog) {
+    const minExp = Math.floor(Math.log10(Math.max(0.01, rawMinPositive)));
+    const maxExp = Math.ceil(Math.log10(Math.max(0.1, rawMax * 1.1)));
+    yMinLog = minExp;
+    yMaxLog = Math.max(minExp + 1, maxExp);
+    for (let e = yMinLog; e <= yMaxLog; e++) {
+      ticks.push(Math.pow(10, e));
+    }
+  } else {
+    yMaxLin = niceUpperBound(rawMax * 1.12);
+    const step = yMaxLin / 4;
+    for (let i = 0; i <= 4; i++) {
+      ticks.push(i * step);
+    }
+  }
+
+  const yToPx = (val) => {
+    if (isLog) {
+      const clamped = Math.max(Math.pow(10, yMinLog), val);
+      const t = (Math.log10(clamped) - yMinLog) / (yMaxLog - yMinLog);
+      return pad.top + plotH - Math.max(0, Math.min(1, t)) * plotH;
+    }
+    const t = val / Math.max(yMaxLin, 1e-6);
+    return pad.top + plotH - Math.max(0, Math.min(1, t)) * plotH;
+  };
+
+  const xToPx = (idx, len) => {
+    if (len <= 1) return pad.left + plotW / 2;
+    return pad.left + (idx / (len - 1)) * plotW;
+  };
+
+  // Horizontal grid + Y labels
+  ctx.lineWidth = 1;
+  ctx.font = '500 11px "JetBrains Mono", monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+
+  ticks.forEach((tv, idx) => {
+    const py = yToPx(tv);
+    ctx.strokeStyle = idx === 0 ? theme.borderMedium : theme.borderSubtle;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, py);
+    ctx.lineTo(pad.left + plotW, py);
+    ctx.stroke();
+
+    ctx.fillStyle = theme.textMuted;
+    ctx.fillText(`${formatAxisMs(tv)} ms`, pad.left - 8, py);
+  });
+
+  // X-axis frame ticks mapped accurately back to actual image indices (1..imageCount)
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.font = '600 11px "JetBrains Mono", monospace';
+  const xTickSlots = Math.min(6, Math.max(2, pointCount));
+  for (let i = 0; i < xTickSlots; i++) {
+    const ratio = xTickSlots === 1 ? 0 : i / (xTickSlots - 1);
+    const px = pad.left + ratio * plotW;
+    const frameNum = Math.max(1, Math.round(1 + ratio * (run.imageCount - 1)));
+    ctx.fillStyle = theme.textMuted;
+    ctx.fillText(`#${frameNum}`, px, pad.top + plotH + 10);
+  }
+
+  // Average dashed reference lines + Series area/stroke
+  seriesList.forEach((s) => {
+    const avgY = yToPx(s.avg);
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = s.color;
+    ctx.globalAlpha = 0.55;
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, avgY);
+    ctx.lineTo(pad.left + plotW, avgY);
+    ctx.stroke();
+    ctx.restore();
+
+    const len = s.values.length;
+    if (len >= 2) {
+      ctx.beginPath();
+      s.values.forEach((v, idx) => {
+        const px = xToPx(idx, len);
+        const py = yToPx(v);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.lineTo(xToPx(len - 1, len), pad.top + plotH);
+      ctx.lineTo(xToPx(0, len), pad.top + plotH);
+      ctx.closePath();
+      ctx.fillStyle = s.fill;
+      ctx.fill();
+    }
+
+    ctx.beginPath();
+    s.values.forEach((v, idx) => {
+      const px = xToPx(idx, len);
+      const py = yToPx(v);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 2.2;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    if (len <= 36) {
+      ctx.fillStyle = s.color;
+      s.values.forEach((v, idx) => {
+        ctx.beginPath();
+        ctx.arc(xToPx(idx, len), yToPx(v), 3, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+  });
+
+  // Active hover crosshair + highlighted points
+  if (hoverSampleIdx !== null && pointCount > 0) {
+    const clampedIdx = Math.max(0, Math.min(pointCount - 1, hoverSampleIdx));
+    const hx = xToPx(clampedIdx, pointCount);
+    ctx.save();
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = theme.borderMedium;
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(hx, pad.top);
+    ctx.lineTo(hx, pad.top + plotH);
+    ctx.stroke();
+    ctx.restore();
+
+    seriesList.forEach((s) => {
+      const len = s.values.length;
+      const idx = Math.min(len - 1, Math.round((clampedIdx / Math.max(1, pointCount - 1)) * (len - 1)));
+      const px = xToPx(idx, len);
+      const py = yToPx(s.values[idx]);
+      ctx.fillStyle = theme.bgCard;
+      ctx.beginPath();
+      ctx.arc(px, py, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    });
+  }
+
+  chartHitMaps.perImage = {
+    pad,
+    plotW,
+    plotH,
+    pointCount,
+    imageCount: run.imageCount,
+    seriesList,
+  };
+}
+
+function drawComparisonChart(run) {
+  const canvas = $('comparisonChartCanvas');
+  const { ctx, width, height } = setupHiDpiCanvas(canvas);
+  const theme = getChartTheme();
+
+  if (run.isCompare) {
+    $('comparisonChartTitle').textContent = 'CPU vs GPU Breakdown';
+    $('comparisonChartSub').textContent = `${run.folderName} · ${run.execType} · ${run.speedup ? `${run.speedup.toFixed(2)}× faster on GPU` : 'Side-by-side comparison'}`;
+    $('comparisonLegend').innerHTML = `
+      <span class="chart-legend-item"><span class="chart-swatch" style="background:${theme.cpu};"></span>CPU</span>
+      <span class="chart-legend-item"><span class="chart-swatch" style="background:${theme.gpu};"></span>GPU</span>
+    `;
+
+    const outerPad = { top: 8, right: 8, bottom: 8, left: 8 };
+    const panelGap = 14;
+    const panelW = Math.max(80, (width - outerPad.left - outerPad.right - panelGap) / 2);
+    const panelH = Math.max(120, height - outerPad.top - outerPad.bottom);
+
+    const panels = [
+      {
+        title: 'Latency / Image',
+        subtitle: 'Lower is faster',
+        x0: outerPad.left,
+        cpuVal: run.cpuMsPerImg,
+        gpuVal: run.gpuMsPerImg,
+        fmt: (v) => (v >= 100 ? `${v.toFixed(0)} ms` : `${v.toFixed(2)} ms`),
+      },
+      {
+        title: 'Throughput',
+        subtitle: 'Higher is faster',
+        x0: outerPad.left + panelW + panelGap,
+        cpuVal: run.cpuFps,
+        gpuVal: run.gpuFps,
+        fmt: (v) => `${v.toFixed(1)} FPS`,
+      },
+    ];
+
+    const bars = [];
+
+    panels.forEach((panel) => {
+      // Subtle inset subpanel card
+      ctx.fillStyle = theme.bgSubtle;
+      ctx.strokeStyle = theme.borderColor;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      if (ctx.roundRect) {
+        ctx.roundRect(panel.x0, outerPad.top, panelW, panelH, 10);
+      } else {
+        ctx.rect(panel.x0, outerPad.top, panelW, panelH);
+      }
+      ctx.fill();
+      ctx.stroke();
+
+      const plotTop = outerPad.top + 42;
+      const plotBottom = outerPad.top + panelH - 42;
+      const plotH = Math.max(40, plotBottom - plotTop);
+      const innerPadX = 18;
+      const innerW = panelW - innerPadX * 2;
+      const panelMax = niceUpperBound(Math.max(panel.cpuVal, panel.gpuVal, 0.1) * 1.2);
+
+      // Panel title
+      ctx.fillStyle = theme.textPrimary;
+      ctx.font = '700 12px "Plus Jakarta Sans", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(panel.title, panel.x0 + panelW / 2, outerPad.top + 10);
+
+      // Baseline & gridlines
+      for (let g = 0; g <= 3; g++) {
+        const y = plotBottom - (g / 3) * plotH;
+        ctx.strokeStyle = g === 0 ? theme.borderMedium : theme.borderSubtle;
+        ctx.beginPath();
+        ctx.moveTo(panel.x0 + innerPadX, y);
+        ctx.lineTo(panel.x0 + panelW - innerPadX, y);
+        ctx.stroke();
+      }
+
+      const barW = Math.min(50, Math.max(22, innerW * 0.28));
+      const spacing = Math.min(20, Math.max(10, innerW * 0.12));
+      const startX = panel.x0 + (panelW - (barW * 2 + spacing)) / 2;
+
+      const pair = [
+        { label: 'CPU', val: panel.cpuVal, color: theme.cpu, x: startX, totalMs: run.cpuTotalMs },
+        { label: 'GPU', val: panel.gpuVal, color: theme.gpu, x: startX + barW + spacing, totalMs: run.gpuTotalMs },
+      ];
+
+      pair.forEach((b) => {
+        const h = Math.max(4, (b.val / panelMax) * plotH);
+        const y = plotBottom - h;
+
+        ctx.fillStyle = b.color;
+        ctx.beginPath();
+        if (ctx.roundRect) {
+          ctx.roundRect(b.x, y, barW, h, [6, 6, 0, 0]);
+        } else {
+          ctx.rect(b.x, y, barW, h);
+        }
+        ctx.fill();
+
+        ctx.fillStyle = theme.textPrimary;
+        ctx.font = '700 11px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(panel.fmt(b.val), b.x + barW / 2, y - 5);
+
+        ctx.fillStyle = theme.textSecondary;
+        ctx.font = '700 11.5px "Plus Jakarta Sans", sans-serif';
+        ctx.textBaseline = 'top';
+        ctx.fillText(b.label, b.x + barW / 2, plotBottom + 7);
+
+        bars.push({
+          x: b.x,
+          y,
+          w: barW,
+          h,
+          title: `${b.label} · ${panel.title}`,
+          rows: [
+            ['Latency/img', `${(b.label === 'CPU' ? run.cpuMsPerImg : run.gpuMsPerImg).toFixed(2)} ms`],
+            ['Throughput', `${(b.label === 'CPU' ? run.cpuFps : run.gpuFps).toFixed(1)} FPS`],
+            ['Total Time', formatDuration(b.totalMs)],
+          ],
+        });
+      });
+
+      ctx.fillStyle = theme.textMuted;
+      ctx.font = '500 10.5px "Plus Jakarta Sans", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(panel.subtitle, panel.x0 + panelW / 2, plotBottom + 23);
+    });
+
+    chartHitMaps.comparison = { bars };
+    return;
+  }
+
+  // Single-Run Mode -> Cross-Run Latency Comparison across up to 8 most recent History runs
+  $('comparisonChartTitle').textContent = 'Cross-Run Latency Comparison';
+  $('comparisonChartSub').textContent = 'Avg ms/img across recent saved runs (selected run highlighted)';
+  $('comparisonLegend').innerHTML = `
+    <span class="chart-legend-item"><span class="chart-swatch" style="background:${theme.gpu};"></span>GPU</span>
+    <span class="chart-legend-item"><span class="chart-swatch" style="background:${theme.cpu};"></span>CPU</span>
+  `;
+
+  const recentRuns = state.history.slice(0, 8).map(normalizeRunRecord).reverse();
+  const pad = { top: 22, right: 16, bottom: 44, left: 58 };
+  const plotW = Math.max(40, width - pad.left - pad.right);
+  const plotH = Math.max(40, height - pad.top - pad.bottom);
+
+  const maxLatency = niceUpperBound(
+    Math.max(
+      0.1,
+      ...recentRuns.map((r) => (r.isCompare ? Math.max(r.cpuMsPerImg, r.gpuMsPerImg) : r.msPerImg))
+    ) * 1.15
+  );
+
+  // Grid lines
+  ctx.lineWidth = 1;
+  ctx.font = '500 11px "JetBrains Mono", monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for (let i = 0; i <= 4; i++) {
+    const val = (maxLatency * i) / 4;
+    const py = pad.top + plotH - (i / 4) * plotH;
+    ctx.strokeStyle = i === 0 ? theme.borderMedium : theme.borderSubtle;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, py);
+    ctx.lineTo(pad.left + plotW, py);
+    ctx.stroke();
+
+    ctx.fillStyle = theme.textMuted;
+    ctx.fillText(`${formatAxisMs(val)} ms`, pad.left - 8, py);
+  }
+
+  const slotW = plotW / Math.max(1, recentRuns.length);
+  const bars = [];
+
+  recentRuns.forEach((r, idx) => {
+    const isSelected = String(r.id) === String(run.id);
+    const slotCenter = pad.left + idx * slotW + slotW / 2;
+
+    if (r.isCompare) {
+      const subBarW = Math.min(20, Math.max(9, slotW * 0.28));
+      const gap = 4;
+      const xCpu = slotCenter - subBarW - gap / 2;
+      const xGpu = slotCenter + gap / 2;
+
+      const items = [
+        { val: r.cpuMsPerImg, bx: xCpu, color: theme.cpu },
+        { val: r.gpuMsPerImg, bx: xGpu, color: theme.gpu },
+      ];
+      items.forEach((it) => {
+        const bh = Math.max(3, (it.val / maxLatency) * plotH);
+        const by = pad.top + plotH - bh;
+        ctx.save();
+        ctx.globalAlpha = isSelected ? 1 : 0.5;
+        ctx.fillStyle = it.color;
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(it.bx, by, subBarW, bh, [4, 4, 0, 0]);
+        else ctx.rect(it.bx, by, subBarW, bh);
+        ctx.fill();
+        ctx.restore();
+      });
+
+      const topY = pad.top + plotH - Math.max((r.cpuMsPerImg / maxLatency) * plotH, (r.gpuMsPerImg / maxLatency) * plotH);
+      ctx.fillStyle = isSelected ? theme.textPrimary : theme.textMuted;
+      ctx.font = `${isSelected ? '700' : '500'} 10px "JetBrains Mono", monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(`${r.speedup ? `${r.speedup.toFixed(1)}×` : `${r.gpuMsPerImg.toFixed(1)}`}`, slotCenter, topY - 4);
+
+      bars.push({
+        x: xCpu,
+        y: topY,
+        w: subBarW * 2 + gap,
+        h: pad.top + plotH - topY,
+        title: `${r.folderName} (CPU vs GPU · ${r.execType})`,
+        rows: [
+          ['GPU Avg', `${r.gpuMsPerImg.toFixed(2)} ms/img`],
+          ['CPU Avg', `${r.cpuMsPerImg.toFixed(2)} ms/img`],
+          ['Speedup', r.speedup ? `${r.speedup.toFixed(2)}×` : '—'],
+        ],
+      });
+    } else {
+      const val = r.msPerImg;
+      const barColor = r.mode === 'GPU' ? theme.gpu : theme.cpu;
+      const barW = Math.min(40, Math.max(16, slotW * 0.52));
+      const bx = slotCenter - barW / 2;
+      const bh = Math.max(3, (val / maxLatency) * plotH);
+      const by = pad.top + plotH - bh;
+
+      ctx.save();
+      ctx.globalAlpha = isSelected ? 1 : 0.45;
+      ctx.fillStyle = barColor;
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(bx, by, barW, bh, [6, 6, 0, 0]);
+      else ctx.rect(bx, by, barW, bh);
+      ctx.fill();
+
+      if (isSelected) {
+        ctx.strokeStyle = theme.textPrimary;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      ctx.fillStyle = isSelected ? theme.textPrimary : theme.textMuted;
+      ctx.font = `${isSelected ? '700' : '500'} 10.5px "JetBrains Mono", monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(`${val.toFixed(1)}`, slotCenter, by - 4);
+
+      bars.push({
+        x: bx,
+        y: by,
+        w: barW,
+        h: bh,
+        title: `${r.folderName} (${r.mode} · ${r.execType})`,
+        rows: [
+          ['Latency/img', `${r.msPerImg.toFixed(2)} ms`],
+          ['Throughput', `${r.fps.toFixed(1)} FPS`],
+          ['Total Time', formatDuration(r.totalMs)],
+        ],
+      });
+    }
+
+    const modeTag = r.isCompare ? 'BOTH' : r.mode;
+    const execShort = r.execType.startsWith('Seq') ? 'Seq' : 'Par';
+    ctx.fillStyle = isSelected ? theme.textPrimary : theme.textMuted;
+    ctx.font = `${isSelected ? '700' : '600'} 10.5px "Plus Jakarta Sans", sans-serif`;
+    ctx.textBaseline = 'top';
+    ctx.fillText(`${modeTag}·${execShort}`, slotCenter, pad.top + plotH + 8);
+    ctx.font = '500 9.5px "JetBrains Mono", monospace';
+    ctx.fillText(`${r.imageCount}i`, slotCenter, pad.top + plotH + 22);
+  });
+
+  chartHitMaps.comparison = { bars };
+}
+
+function attachChartTooltips() {
+  const tip = $('graphsTooltip');
+  const perCanvas = $('perImageChartCanvas');
+  const cmpCanvas = $('comparisonChartCanvas');
+
+  const positionTooltip = (e) => {
+    const pad = 14;
+    const rect = tip.getBoundingClientRect();
+    let left = e.clientX + pad;
+    let top = e.clientY + pad;
+    if (left + rect.width > window.innerWidth - 10) left = e.clientX - rect.width - pad;
+    if (top + rect.height > window.innerHeight - 10) top = e.clientY - rect.height - pad;
+    tip.style.left = `${Math.max(8, left)}px`;
+    tip.style.top = `${Math.max(8, top)}px`;
+  };
+
+  perCanvas.addEventListener('mousemove', (e) => {
+    const map = chartHitMaps.perImage;
+    if (!map) {
+      hideGraphTooltip();
+      return;
+    }
+    const rect = perCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    if (
+      x < map.pad.left ||
+      x > map.pad.left + map.plotW ||
+      y < map.pad.top ||
+      y > map.pad.top + map.plotH
+    ) {
+      hideGraphTooltip();
+      return;
+    }
+
+    const ratio = (x - map.pad.left) / Math.max(1, map.plotW);
+    const sampleIdx = Math.max(0, Math.min(map.pointCount - 1, Math.round(ratio * (map.pointCount - 1))));
+    const frameNum = Math.max(1, Math.round(1 + ratio * (map.imageCount - 1)));
+
+    if (chartHitMaps.hoverIdx !== sampleIdx && chartHitMaps.activeRun) {
+      chartHitMaps.hoverIdx = sampleIdx;
+      drawPerImageChart(chartHitMaps.activeRun, sampleIdx);
+    }
+
+    const rowsHtml = map.seriesList
+      .map((s) => {
+        const idx = Math.min(s.values.length - 1, Math.round(ratio * (s.values.length - 1)));
+        const val = s.values[idx];
+        const name = s.key === 'cpu' ? 'CPU' : 'GPU';
+        return `<div class="chart-tooltip-row"><span style="color:${s.color};font-weight:700;">${name}</span><span>${val.toFixed(2)} ms</span></div>`;
+      })
+      .join('');
+
+    let extraHtml = '';
+    if (map.seriesList.length === 2) {
+      const cpuVal = map.seriesList[0].values[Math.min(map.seriesList[0].values.length - 1, sampleIdx)];
+      const gpuVal = map.seriesList[1].values[Math.min(map.seriesList[1].values.length - 1, sampleIdx)];
+      if (gpuVal > 0) {
+        extraHtml = `<div class="chart-tooltip-row"><span>Speedup</span><span>${(cpuVal / gpuVal).toFixed(2)}×</span></div>`;
+      }
+    } else if (map.seriesList.length === 1) {
+      const val = map.seriesList[0].values[sampleIdx];
+      const delta = val - map.seriesList[0].avg;
+      const sign = delta >= 0 ? '+' : '';
+      extraHtml = `<div class="chart-tooltip-row"><span>vs Avg</span><span>${sign}${delta.toFixed(2)} ms</span></div>`;
+    }
+
+    tip.innerHTML = `<div class="chart-tooltip-title">Image #${frameNum}</div>${rowsHtml}${extraHtml}`;
+    tip.style.display = 'block';
+    positionTooltip(e);
+  });
+
+  perCanvas.addEventListener('mouseleave', hideGraphTooltip);
+
+  cmpCanvas.addEventListener('mousemove', (e) => {
+    const map = chartHitMaps.comparison;
+    if (!map || !map.bars.length) {
+      hideGraphTooltip();
+      return;
+    }
+    const rect = cmpCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    const hit = map.bars.find((b) => x >= b.x - 4 && x <= b.x + b.w + 4 && y >= b.y - 12 && y <= b.y + b.h + 24);
+    if (!hit) {
+      hideGraphTooltip();
+      return;
+    }
+
+    const rowsHtml = hit.rows
+      .map(([k, v]) => `<div class="chart-tooltip-row"><span>${escapeHtml(k)}</span><span>${escapeHtml(v)}</span></div>`)
+      .join('');
+    tip.innerHTML = `<div class="chart-tooltip-title">${escapeHtml(hit.title)}</div>${rowsHtml}`;
+    tip.style.display = 'block';
+    positionTooltip(e);
+  });
+
+  cmpCanvas.addEventListener('mouseleave', hideGraphTooltip);
+}
+
+function renderHistoryPage() {
   $('historyCountTag').textContent = String(state.history.length);
   const list = $('historyList');
 
+  // Compute summary strip across all recorded runs
+  let totalImages = 0;
+  let bestSpeedup = 0;
+  let peakFps = 0;
+
+  for (const raw of state.history) {
+    const count = Number(raw.imageCount || raw.iterations || 1);
+    totalImages += count;
+    if (raw.speedup && Number(raw.speedup) > bestSpeedup) {
+      bestSpeedup = Number(raw.speedup);
+    }
+    const fpsCandidate = Number(
+      raw.gpuFps ?? raw.fps ?? ((count * 1000) / Math.max(0.001, Number(raw.totalMs ?? raw.gpuMs ?? raw.cpuMs ?? 1)))
+    );
+    if (fpsCandidate > peakFps) peakFps = fpsCandidate;
+  }
+
+  $('histStatRuns').textContent = String(state.history.length);
+  $('histStatImages').textContent = String(totalImages);
+  $('histStatSpeedup').textContent = bestSpeedup > 0 ? `${bestSpeedup.toFixed(2)}×` : '—';
+  $('histStatFps').textContent = peakFps > 0 ? `${peakFps.toFixed(1)} FPS` : '—';
+
   if (!state.history.length) {
-    list.innerHTML = '<div class="history-empty">No folders have been processed yet. Upload a folder and click <strong>Process</strong> to record execution history.</div>';
+    list.innerHTML = '<div class="history-empty">No folders have been processed yet. Click <strong>Back</strong>, upload a folder, and click <strong>Process</strong> or <strong>Process Both</strong> to record detailed execution history.</div>';
     return;
   }
 
@@ -1085,61 +2353,74 @@ function renderHistoryModal() {
       const imageCount = Number(raw.imageCount || raw.iterations || 1);
       const mode = raw.mode || (raw.gpuMs > 0 && raw.cpuMs > 0 ? 'COMPARE' : raw.gpuMs > 0 ? 'GPU' : 'CPU');
       const isCompare = mode === 'COMPARE';
+      const execType = raw.executionType || 'Parallel';
       const engine = raw.engine || (mode === 'GPU' ? 'Integrated GPU' : 'CPU Sequential');
       const deviceName = raw.deviceName || raw.gpuRenderer || engine;
       const resolution = raw.resolution || (raw.width && raw.height ? `${raw.width}×${raw.height}` : 'Original');
 
       const timeStr = new Date(raw.timestamp).toLocaleString([], {
+        year: 'numeric',
         month: 'short',
         day: 'numeric',
         hour: '2-digit',
         minute: '2-digit',
       });
-      const opsStr = Array.isArray(raw.operations) && raw.operations.length
-        ? raw.operations.join(', ')
-        : 'None';
+      const opsArr = Array.isArray(raw.operations) && raw.operations.length ? raw.operations : [];
+      const opsPillsHtml = opsArr.length
+        ? opsArr.map((op) => `<span class="history-op-pill">${escapeHtml(op)}</span>`).join('')
+        : '<span class="history-op-pill">None</span>';
 
       if (isCompare) {
         const cpuTotal = Number(raw.cpuTotalMs ?? raw.cpuMs ?? 0);
         const gpuTotal = Number(raw.gpuTotalMs ?? raw.gpuMs ?? raw.totalMs ?? 0);
         const cpuPerImg = Number(raw.cpuMsPerImg ?? (cpuTotal / Math.max(1, imageCount)));
         const gpuPerImg = Number(raw.gpuMsPerImg ?? (gpuTotal / Math.max(1, imageCount)));
+        const cpuFps = Number(raw.cpuFps ?? ((imageCount * 1000) / Math.max(0.001, cpuTotal)));
         const gpuFps = Number(raw.gpuFps ?? ((imageCount * 1000) / Math.max(0.001, gpuTotal)));
-        const speedupText = raw.speedup ? `${raw.speedup}×` : `${(cpuTotal / Math.max(0.001, gpuTotal)).toFixed(2)}×`;
+        const speedupVal = raw.speedup ? Number(raw.speedup) : (cpuTotal / Math.max(0.001, gpuTotal));
+        const fasterPct = cpuTotal > 0 ? ((1 - gpuTotal / cpuTotal) * 100).toFixed(1) : '0.0';
 
         return `
           <div class="history-entry">
             <div class="history-entry-top">
               <div class="history-folder">
                 <span>${escapeHtml(folderName)}</span>
-                <span class="count-pill green">CPU vs GPU · ${escapeHtml(engine)}</span>
+                <span class="count-pill green">CPU vs GPU · ${escapeHtml(execType)} · ${escapeHtml(engine)}</span>
               </div>
               <span class="history-time">${escapeHtml(timeStr)}</span>
             </div>
             <div class="history-metrics-row">
               <div class="hm-item">
-                <div class="hm-k">Images</div>
-                <div class="hm-v">${imageCount}</div>
+                <div class="hm-k">Batch Workload</div>
+                <div class="hm-v">${imageCount} images</div>
+                <div class="hm-sub">${escapeHtml(resolution)}</div>
               </div>
               <div class="hm-item">
-                <div class="hm-k">CPU Time</div>
-                <div class="hm-v">${formatDuration(cpuTotal)} <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">(${cpuPerImg.toFixed(1)} ms/img)</span></div>
+                <div class="hm-k">CPU Execution</div>
+                <div class="hm-v">${formatDuration(cpuTotal)}</div>
+                <div class="hm-sub">${cpuPerImg.toFixed(2)} ms/img · ${cpuFps.toFixed(1)} FPS</div>
               </div>
               <div class="hm-item">
-                <div class="hm-k">GPU Time</div>
-                <div class="hm-v">${formatDuration(gpuTotal)} <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">(${gpuPerImg.toFixed(1)} ms/img)</span></div>
+                <div class="hm-k">GPU Execution</div>
+                <div class="hm-v">${formatDuration(gpuTotal)}</div>
+                <div class="hm-sub">${gpuPerImg.toFixed(2)} ms/img · ${gpuFps.toFixed(1)} FPS</div>
               </div>
               <div class="hm-item">
-                <div class="hm-k">GPU Rate</div>
+                <div class="hm-k">Throughput Gain</div>
                 <div class="hm-v">${gpuFps.toFixed(1)} FPS</div>
+                <div class="hm-sub">vs ${cpuFps.toFixed(1)} FPS on CPU</div>
               </div>
               <div class="hm-item">
                 <div class="hm-k">Speedup</div>
-                <div class="hm-v" style="color:var(--accent-orange);">${speedupText}</div>
+                <div class="hm-v" style="color:var(--accent-orange);">${speedupVal.toFixed(2)}×</div>
+                <div class="hm-sub">${fasterPct}% faster on GPU</div>
               </div>
             </div>
             <div class="history-meta-line">
-              <span><strong>Operations:</strong> ${escapeHtml(opsStr)} (${escapeHtml(resolution)})</span>
+              <div class="history-ops-badges">
+                <strong>Operations:</strong>
+                ${opsPillsHtml}
+              </div>
               <div class="history-devices-row">
                 <span><strong>CPU Device:</strong> ${escapeHtml(raw.cpuDeviceName || `${state.systemInfo.cpuModel} (${state.systemInfo.cpuCores} cores)`)}</span>
                 <span><strong>GPU Device:</strong> ${escapeHtml(raw.gpuDeviceName || deviceName)}</span>
@@ -1161,35 +2442,45 @@ function renderHistoryModal() {
           <div class="history-entry-top">
             <div class="history-folder">
               <span>${escapeHtml(folderName)}</span>
-              <span class="count-pill ${pillClass}">${escapeHtml(mode)} · ${escapeHtml(engine)}</span>
+              <span class="count-pill ${pillClass}">${escapeHtml(mode)} · ${escapeHtml(execType)} · ${escapeHtml(engine)}</span>
             </div>
             <span class="history-time">${escapeHtml(timeStr)}</span>
           </div>
           <div class="history-metrics-row">
             <div class="hm-item">
-              <div class="hm-k">Images</div>
-              <div class="hm-v">${imageCount}</div>
+              <div class="hm-k">Batch Workload</div>
+              <div class="hm-v">${imageCount} images</div>
+              <div class="hm-sub">${escapeHtml(resolution)}</div>
             </div>
             <div class="hm-item">
               <div class="hm-k">Total Time</div>
               <div class="hm-v">${formatDuration(totalMs)}</div>
+              <div class="hm-sub">${escapeHtml(mode)} ${escapeHtml(execType)}</div>
             </div>
             <div class="hm-item">
-              <div class="hm-k">Per Image</div>
+              <div class="hm-k">Latency / Image</div>
               <div class="hm-v">${msPerImg.toFixed(2)} ms</div>
+              <div class="hm-sub">Average per frame</div>
             </div>
             <div class="hm-item">
               <div class="hm-k">Throughput</div>
               <div class="hm-v">${fps.toFixed(1)} FPS</div>
+              <div class="hm-sub">Frames per second</div>
             </div>
             <div class="hm-item">
               <div class="hm-k">Speedup</div>
               <div class="hm-v">—</div>
+              <div class="hm-sub">Single mode run</div>
             </div>
           </div>
           <div class="history-meta-line">
-            <span><strong>Operations:</strong> ${escapeHtml(opsStr)} (${escapeHtml(resolution)})</span>
-            <span><strong>Device:</strong> ${escapeHtml(deviceName)}</span>
+            <div class="history-ops-badges">
+              <strong>Operations:</strong>
+              ${opsPillsHtml}
+            </div>
+            <div class="history-devices-row">
+              <span><strong>${escapeHtml(mode)} Device:</strong> ${escapeHtml(deviceName)}</span>
+            </div>
           </div>
         </div>
       `;
@@ -1257,6 +2548,12 @@ async function readDroppedEntries(dataTransfer) {
 }
 
 async function init() {
+  loadSavedPrefs();
+  applyThemeUI();
+  $('resizeSelect').value = state.targetPreset;
+  updateHeaderTogglesUI();
+  updateOperationUI();
+
   // Auto-detect NVIDIA CUDA vs. Integrated GPU
   try {
     const [sysRes, benchRes] = await Promise.all([
@@ -1267,33 +2564,52 @@ async function init() {
       const sys = await sysRes.json();
       state.systemInfo = sys;
       state.engine = sys.cudaAvailable ? 'nvidia' : 'integrated';
-      updateEngineToggleUI();
+      updateHeaderTogglesUI();
     }
     if (benchRes.ok) {
       const data = await benchRes.json();
       state.history = data.history || [];
-      renderHistoryModal();
+      renderHistoryPage();
     }
   } catch {
     state.engine = 'integrated';
-    updateEngineToggleUI();
+    updateHeaderTogglesUI();
   }
 
-  // Header Engine Toggle
-  document.querySelectorAll('.engine-btn').forEach((btn) => {
+  // Header Toggle 1: CPU / GPU
+  document.querySelectorAll('#deviceToggle .seg-toggle-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (state.isProcessing) return;
+      state.device = btn.dataset.device;
+      updateHeaderTogglesUI();
+      savePrefs();
+    });
+  });
+
+  // Header Toggle 2: Integrated / CUDA (only active when GPU is selected)
+  document.querySelectorAll('#engineToggle .seg-toggle-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (state.isProcessing || state.device !== 'gpu') return;
       state.engine = btn.dataset.engine;
-      updateEngineToggleUI();
+      updateHeaderTogglesUI();
+    });
+  });
+
+  // Header Toggle 3: Sequential / Parallel
+  document.querySelectorAll('#parallelToggle .seg-toggle-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (state.isProcessing) return;
+      state.parallelMode = btn.dataset.parallel;
+      updateHeaderTogglesUI();
+      savePrefs();
     });
   });
 
   // Theme Toggle
   $('themeBtn').addEventListener('click', () => {
     state.isDark = !state.isDark;
-    $('spaShell').classList.toggle('dark-theme', state.isDark);
-    $('iconMoon').style.display = state.isDark ? 'none' : 'block';
-    $('iconSun').style.display = state.isDark ? 'block' : 'none';
+    applyThemeUI();
+    savePrefs();
   });
 
   // Team Dropdown
@@ -1303,23 +2619,47 @@ async function init() {
   });
   document.addEventListener('click', () => $('teamDropdown').classList.remove('open'));
 
-  // History Modal
+  // Full-Page History & Graphs Navigation
   $('historyBtn').addEventListener('click', () => {
-    renderHistoryModal();
-    $('historyModalBackdrop').classList.add('open');
-  });
-  $('closeHistoryBtn').addEventListener('click', () => {
-    $('historyModalBackdrop').classList.remove('open');
-  });
-  $('historyModalBackdrop').addEventListener('click', (e) => {
-    if (e.target === $('historyModalBackdrop')) {
-      $('historyModalBackdrop').classList.remove('open');
+    if (state.activePage === 'history') {
+      closeHistoryPage();
+    } else {
+      openHistoryPage();
     }
   });
+  $('graphsBtn').addEventListener('click', () => {
+    if (state.activePage === 'graphs') {
+      closeGraphsPage();
+    } else {
+      openGraphsPage();
+    }
+  });
+  $('backToWorkspaceBtn').addEventListener('click', closeHistoryPage);
+  $('backFromGraphsBtn').addEventListener('click', closeGraphsPage);
+
+  $('graphRunSelect').addEventListener('change', (e) => {
+    state.selectedGraphRunId = e.target.value;
+    renderGraphsPage();
+  });
+
+  document.querySelectorAll('#graphScaleToggle .seg-toggle-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.graphScale = btn.dataset.scale;
+      renderGraphsPage();
+    });
+  });
+
   $('clearHistoryBtn').addEventListener('click', async () => {
     await fetch('/api/benchmarks', { method: 'DELETE' });
     state.history = [];
-    renderHistoryModal();
+    state.selectedGraphRunId = null;
+    renderHistoryPage();
+    if (state.activePage === 'graphs') renderGraphsPage();
+  });
+
+  attachChartTooltips();
+  window.addEventListener('resize', () => {
+    if (state.activePage === 'graphs') renderGraphsPage();
   });
 
   // Folder Upload & Drag/Drop
@@ -1348,7 +2688,7 @@ async function init() {
   $('prevOutputBtn').addEventListener('click', () => showResultPreview(state.resultIndex - 1));
   $('nextOutputBtn').addEventListener('click', () => showResultPreview(state.resultIndex + 1));
 
-  // Operation Toggles
+  // Operation Toggles (saved locally)
   [
     ['opResize', 'resize'],
     ['opGrayscale', 'grayscale'],
@@ -1358,27 +2698,18 @@ async function init() {
     $(btnId).addEventListener('click', () => {
       state.operations[key] = !state.operations[key];
       updateOperationUI();
+      savePrefs();
     });
   });
 
   $('resizeSelect').addEventListener('change', (e) => {
     state.targetPreset = e.target.value;
-  });
-
-  // CPU / GPU Toggle
-  document.querySelectorAll('.device-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.device-btn').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      state.device = btn.dataset.device;
-    });
+    savePrefs();
   });
 
   $('processBtn').addEventListener('click', () => processFolder(false));
   $('processBothBtn').addEventListener('click', () => processFolder(true));
   $('saveFolderBtn').addEventListener('click', saveWholeFolder);
-
-  updateOperationUI();
 }
 
 document.addEventListener('DOMContentLoaded', init);
