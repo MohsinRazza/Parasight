@@ -1,7 +1,45 @@
 [
   {
-    "id": 1796896783837,
-    "timestamp": "2026-12-10T09:59:43.837Z",
+    "id": 1796897650366,
+    "timestamp": "2026-12-10T10:14:10.366Z",
+    "folderName": "PlayingCards",
+    "imageCount": 10,
+    "mode": "COMPARE",
+    "engine": "CPU vs Integrated GPU",
+    "deviceName": "CPU: Intel(R) Core(TM) i5-8350U CPU @ 1.70GHz (8 cores) · GPU: ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), O",
+    "resolution": "1760×2380",
+    "operations": [
+      "Grayscale",
+      "Gaussian 5×5",
+      "Sobel Edge"
+    ],
+    "totalMs": 89.1,
+    "msPerImg": 8.91,
+    "fps": 112.2,
+    "speedup": 43.5
+  },
+  {
+    "id": 1796897636390,
+    "timestamp": "2026-12-10T10:13:56.390Z",
+    "folderName": "PlayingCards",
+    "imageCount": 10,
+    "mode": "CPU",
+    "engine": "CPU Sequential",
+    "deviceName": "Intel(R) Core(TM) i5-8350U CPU @ 1.70GHz (8 cores)",
+    "resolution": "1760×2380",
+    "operations": [
+      "Grayscale",
+      "Gaussian 5×5",
+      "Sobel Edge"
+    ],
+    "totalMs": 4043.4,
+    "msPerImg": 404.34,
+    "fps": 2.5,
+    "speedup": null
+  },
+  {
+    "id": 1796897625346,
+    "timestamp": "2026-12-10T10:13:45.346Z",
     "folderName": "PlayingCards",
     "imageCount": 10,
     "mode": "GPU",
@@ -13,78 +51,9 @@
       "Gaussian 5×5",
       "Sobel Edge"
     ],
-    "totalMs": 159.5,
-    "msPerImg": 15.95,
-    "fps": 62.7,
+    "totalMs": 121.4,
+    "msPerImg": 12.14,
+    "fps": 82.4,
     "speedup": null
-  },
-  {
-    "id": 1796896774678,
-    "timestamp": "2026-12-10T09:59:34.678Z",
-    "folderName": "PlayingCards",
-    "imageCount": 10,
-    "mode": "GPU",
-    "engine": "Integrated GPU",
-    "deviceName": "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL ES 3.2)",
-    "resolution": "1760×2380",
-    "operations": [
-      "Grayscale",
-      "Gaussian 5×5"
-    ],
-    "totalMs": 170.2,
-    "msPerImg": 17.02,
-    "fps": 58.8,
-    "speedup": null
-  },
-  {
-    "id": 1796896759004,
-    "timestamp": "2026-12-10T09:59:19.004Z",
-    "folderName": "PlayingCards",
-    "imageCount": 10,
-    "mode": "GPU",
-    "engine": "Integrated GPU",
-    "deviceName": "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL ES 3.2)",
-    "resolution": "1760×2380",
-    "operations": [
-      "Grayscale"
-    ],
-    "totalMs": 158.7,
-    "msPerImg": 15.87,
-    "fps": 63,
-    "speedup": null
-  },
-  {
-    "id": 1796896697391,
-    "timestamp": "2026-12-10T09:58:17.391Z",
-    "folderName": "PlayingCards",
-    "imageCount": 10,
-    "mode": "CPU",
-    "engine": "CPU Sequential",
-    "deviceName": "Intel(R) Core(TM) i5-8350U CPU @ 1.70GHz (8 cores)",
-    "resolution": "1760×2380",
-    "operations": [
-      "Grayscale"
-    ],
-    "totalMs": 942.5,
-    "msPerImg": 94.25,
-    "fps": 10.6,
-    "speedup": null
-  },
-  {
-    "id": 1796896663864,
-    "timestamp": "2026-12-10T09:57:43.864Z",
-    "folderName": "PlayingCards",
-    "imageCount": 10,
-    "mode": "COMPARE",
-    "engine": "CPU vs Integrated GPU",
-    "deviceName": "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL ES 3.2)",
-    "resolution": "1760×2380",
-    "operations": [
-      "Grayscale"
-    ],
-    "totalMs": 173.1,
-    "msPerImg": 17.31,
-    "fps": 57.8,
-    "speedup": 7.07
   }
 ]

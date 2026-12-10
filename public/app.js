@@ -373,7 +373,6 @@ const state = {
   resultIndex: 0,
   resultCache: new Map(), // integrated mode: index -> { rgba, width, height }
   resultRunMeta: null,    // { engine, mode, ops, targetPreset, count, totalMs, sessionId, deviceName }
-  comparisons: new Map(),
   history: [],
 };
 
@@ -401,15 +400,6 @@ function getTargetDimensions(srcW, srcH) {
   }
   const [w, h] = state.targetPreset.split('x').map(Number);
   return { w, h };
-}
-
-function getRunSignature() {
-  const opsKey = Object.entries(state.operations)
-    .filter(([, v]) => v)
-    .map(([k]) => k)
-    .join('+');
-  const resKey = state.operations.resize ? state.targetPreset : 'original';
-  return `${state.engine}:${state.folderName}:${state.files.length}:${resKey}:${opsKey}`;
 }
 
 function getOpsLabels(opsObj) {
@@ -899,7 +889,9 @@ async function processFolder(runBoth = false) {
           imageCount: count,
           mode: 'COMPARE',
           engine: engineLabel,
-          deviceName: gpuSummary.deviceName,
+          deviceName: `CPU: ${cpuSummary.deviceName} · GPU: ${gpuSummary.deviceName}`,
+          cpuDeviceName: cpuSummary.deviceName,
+          gpuDeviceName: gpuSummary.deviceName,
           resolution: gpuSummary.resLabel,
           operations: getOpsLabels(opsSnapshot),
           totalMs: gpuSummary.totalMs,
@@ -1131,11 +1123,11 @@ function renderHistoryModal() {
               </div>
               <div class="hm-item">
                 <div class="hm-k">CPU Time</div>
-                <div class="hm-v">${formatDuration(cpuTotal)} <span style="font-size:10px;color:var(--text-secondary);">(${cpuPerImg.toFixed(1)}ms)</span></div>
+                <div class="hm-v">${formatDuration(cpuTotal)} <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">(${cpuPerImg.toFixed(1)} ms/img)</span></div>
               </div>
               <div class="hm-item">
                 <div class="hm-k">GPU Time</div>
-                <div class="hm-v">${formatDuration(gpuTotal)} <span style="font-size:10px;color:var(--text-secondary);">(${gpuPerImg.toFixed(1)}ms)</span></div>
+                <div class="hm-v">${formatDuration(gpuTotal)} <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">(${gpuPerImg.toFixed(1)} ms/img)</span></div>
               </div>
               <div class="hm-item">
                 <div class="hm-k">GPU Rate</div>
@@ -1148,7 +1140,10 @@ function renderHistoryModal() {
             </div>
             <div class="history-meta-line">
               <span><strong>Operations:</strong> ${escapeHtml(opsStr)} (${escapeHtml(resolution)})</span>
-              <span><strong>Device:</strong> ${escapeHtml(deviceName)}</span>
+              <div class="history-devices-row">
+                <span><strong>CPU Device:</strong> ${escapeHtml(raw.cpuDeviceName || `${state.systemInfo.cpuModel} (${state.systemInfo.cpuCores} cores)`)}</span>
+                <span><strong>GPU Device:</strong> ${escapeHtml(raw.gpuDeviceName || deviceName)}</span>
+              </div>
             </div>
           </div>
         `;
