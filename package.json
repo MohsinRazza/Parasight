@@ -1,0 +1,11 @@
+{
+  "name": "pdc-gpu-image-lab",
+  "version": "1.0.0",
+  "description": "CS-424 Parallel Image Processing using GPU Computing (Node.js + WebGL2 Parallel Shaders vs Sequential CPU)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "author": "Maliha Shafi, Anam Asjad, Mohsin Raza",
+  "license": "MIT"
+}

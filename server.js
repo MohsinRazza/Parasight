@@ -1,0 +1,464 @@
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { spawn, execFile } = require('node:child_process');
+
+const PORT = Number(process.env.PORT) || 3000;
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const RESULTS_DIR = path.join(__dirname, 'results');
+const HISTORY_FILE = path.join(RESULTS_DIR, 'web_benchmarks.json');
+const SESSIONS_ROOT = path.join(os.tmpdir(), 'parasight-sessions');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+};
+
+function probeOneBinary(bin) {
+  return new Promise((resolve) => {
+    if (bin.includes(path.sep) && !fs.existsSync(bin)) {
+      resolve(null);
+      return;
+    }
+    execFile(bin, [path.join(__dirname, 'processor.py'), '--probe'], { encoding: 'utf8', timeout: 8000 }, (err, stdout) => {
+      if (err) {
+        resolve(null);
+        return;
+      }
+      try {
+        resolve({ bin, probe: JSON.parse(stdout.trim()) });
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
+async function detectPythonBinary() {
+  const candidates = [
+    process.env.PYTHON_BIN,
+    path.join(os.homedir(), 'anaconda3', 'envs', 'utility', 'bin', 'python'),
+    path.join(os.homedir(), 'miniconda3', 'envs', 'utility', 'bin', 'python'),
+    'python3',
+    'python',
+  ].filter(Boolean);
+
+  for (const bin of candidates) {
+    const found = await probeOneBinary(bin);
+    if (found) return found;
+  }
+  return {
+    bin: null,
+    probe: {
+      python: null,
+      cv2: false,
+      torch: false,
+      cudaAvailable: false,
+      cudaDeviceName: null,
+      cudaSms: 0,
+    },
+  };
+}
+
+let pythonInfoPromise = detectPythonBinary();
+
+function getPythonInfo(refresh = false) {
+  if (refresh) pythonInfoPromise = detectPythonBinary();
+  return pythonInfoPromise;
+}
+
+function readHistory() {
+  try {
+    if (fs.existsSync(HISTORY_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch {
+    // Ignore malformed file
+  }
+  return [];
+}
+
+function writeHistory(entries) {
+  fs.mkdirSync(RESULTS_DIR, { recursive: true });
+  fs.writeFileSync(HISTORY_FILE, JSON.stringify(entries.slice(0, 100), null, 2));
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function readRequestBody(req, maxBytes = 40 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function sanitizeSessionId(raw) {
+  return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+}
+
+function getSessionPaths(sessionId) {
+  const clean = sanitizeSessionId(sessionId);
+  if (!clean) return null;
+  const base = path.join(SESSIONS_ROOT, clean);
+  return {
+    id: clean,
+    base,
+    input: path.join(base, 'input'),
+    output: path.join(base, 'output'),
+  };
+}
+
+// Pure Node.js CRC32 + uncompressed ZIP builder for Save Folder fallback
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZipBuffer(files) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const { name, data } of files) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const crc = crc32(data);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0, 6);
+    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(data.length, 18);
+    localHeader.writeUInt32LE(data.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, data);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0, 8);
+    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(data.length, 20);
+    centralHeader.writeUInt32LE(data.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + data.length;
+  }
+
+  const centralSize = centralParts.reduce((s, b) => s + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
+function serveStatic(reqPath, res) {
+  if (reqPath === '/logo.jpeg') {
+    const logoPath = path.join(__dirname, 'logo.jpeg');
+    fs.readFile(logoPath, (err, data) => {
+      if (err) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Logo Not Found');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': data.length });
+      res.end(data);
+    });
+    return;
+  }
+
+  const cleanPath = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
+  const resolved = path.resolve(PUBLIC_DIR, cleanPath);
+
+  if (!resolved.startsWith(PUBLIC_DIR + path.sep) && resolved !== PUBLIC_DIR) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Forbidden');
+    return;
+  }
+
+  fs.readFile(resolved, (err, data) => {
+    if (err) {
+      res.writeHead(err.code === 'ENOENT' ? 404 : 500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(err.code === 'ENOENT' ? 'Not Found' : 'Internal Server Error');
+      return;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      'Content-Length': data.length,
+    });
+    res.end(data);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+  // System & Hardware Auto-Detection
+  if (req.method === 'GET' && url.pathname === '/api/system-info') {
+    const pyInfo = await getPythonInfo(url.searchParams.get('refresh') === '1');
+    const cpus = os.cpus();
+    return sendJson(res, 200, {
+      hostname: os.hostname(),
+      platform: `${os.type()} ${os.release()} (${os.arch()})`,
+      cpuModel: cpus[0]?.model?.trim() || 'CPU',
+      cpuCores: cpus.length,
+      totalMemoryGB: +(os.totalmem() / 1024 ** 3).toFixed(1),
+      nodeVersion: process.version,
+      pythonReady: Boolean(pyInfo.bin),
+      ...pyInfo.probe,
+    });
+  }
+
+  // Benchmarks History CRUD
+  if (req.method === 'GET' && url.pathname === '/api/benchmarks') {
+    return sendJson(res, 200, { history: readHistory() });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/benchmarks') {
+    try {
+      const raw = await readRequestBody(req, 128 * 1024);
+      const entry = JSON.parse(raw);
+      const count = Math.max(1, Number(entry.imageCount) || 1);
+      const totalMs = Math.max(0.001, Number(entry.totalMs) || 0);
+      const record = {
+        id: Date.now(),
+        timestamp: new Date().toISOString(),
+        folderName: String(entry.folderName || 'Selected Folder').slice(0, 80),
+        imageCount: count,
+        mode: String(entry.mode || 'GPU').toUpperCase(),
+        engine: String(entry.engine || 'Integrated GPU').slice(0, 60),
+        deviceName: String(entry.deviceName || '').slice(0, 120),
+        resolution: String(entry.resolution || 'Original').slice(0, 40),
+        operations: Array.isArray(entry.operations) ? entry.operations.slice(0, 8) : [],
+        totalMs: +totalMs.toFixed(2),
+        msPerImg: +(totalMs / count).toFixed(2),
+        fps: +((count * 1000) / totalMs).toFixed(1),
+        speedup: entry.speedup ? +Number(entry.speedup).toFixed(2) : null,
+      };
+      const updated = [record, ...readHistory()];
+      writeHistory(updated);
+      return sendJson(res, 201, { saved: record, history: updated.slice(0, 100) });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message || 'Invalid JSON' });
+    }
+  }
+
+  if (req.method === 'DELETE' && url.pathname === '/api/benchmarks') {
+    writeHistory([]);
+    return sendJson(res, 200, { history: [] });
+  }
+
+  // Python Session Endpoints (NVIDIA CUDA / OpenCV C++ Backend)
+  if (req.method === 'POST' && url.pathname === '/api/python/session') {
+    const id = `ps_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const paths = getSessionPaths(id);
+    fs.mkdirSync(paths.input, { recursive: true });
+    fs.mkdirSync(paths.output, { recursive: true });
+    return sendJson(res, 201, { sessionId: id });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/python/upload-batch') {
+    try {
+      const raw = await readRequestBody(req, 48 * 1024 * 1024);
+      const payload = JSON.parse(raw);
+      const paths = getSessionPaths(payload.sessionId);
+      if (!paths || !fs.existsSync(paths.input)) {
+        return sendJson(res, 404, { error: 'Invalid session' });
+      }
+      const files = Array.isArray(payload.files) ? payload.files : [];
+      for (const item of files) {
+        const idx = String(Number(item.index) || 0).padStart(6, '0');
+        const extMatch = String(item.name || '').match(/\.(jpe?g|png|webp|bmp)$/i);
+        const ext = extMatch ? extMatch[0].toLowerCase() : '.png';
+        const base64 = String(item.dataUrl || '').replace(/^data:[^;]+;base64,/, '');
+        fs.writeFileSync(path.join(paths.input, `${idx}${ext}`), Buffer.from(base64, 'base64'));
+      }
+      return sendJson(res, 200, { uploaded: files.length });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message || 'Upload failed' });
+    }
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/python/process') {
+    const paths = getSessionPaths(url.searchParams.get('sessionId'));
+    if (!paths || !fs.existsSync(paths.input)) {
+      return sendJson(res, 404, { error: 'Session not found' });
+    }
+    const pyInfo = await getPythonInfo();
+    if (!pyInfo.bin) {
+      return sendJson(res, 500, { error: 'Python environment not found on server' });
+    }
+
+    // Clear previous outputs for fresh run on same session
+    fs.rmSync(paths.output, { recursive: true, force: true });
+    fs.mkdirSync(paths.output, { recursive: true });
+
+    const mode = url.searchParams.get('mode') === 'gpu' ? 'gpu' : 'cpu';
+    const ops = url.searchParams.get('ops') || 'resize,grayscale,gaussian,sobel';
+    const size = url.searchParams.get('size') || '1920x1080';
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+
+    const child = spawn(pyInfo.bin, [
+      path.join(__dirname, 'processor.py'),
+      '--input-dir', paths.input,
+      '--output-dir', paths.output,
+      '--mode', mode,
+      '--ops', ops,
+      '--size', size,
+    ]);
+
+    let buffer = '';
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        if (line.trim()) res.write(`data: ${line.trim()}\n\n`);
+      }
+    });
+
+    let stderrText = '';
+    child.stderr.on('data', (chunk) => {
+      stderrText += chunk.toString('utf8');
+    });
+
+    child.on('close', (code) => {
+      if (buffer.trim()) res.write(`data: ${buffer.trim()}\n\n`);
+      if (code !== 0 && !res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ type: 'error', error: stderrText.trim() || `Python exited with code ${code}` })}\n\n`);
+      }
+      if (!res.writableEnded) res.end();
+    });
+
+    req.on('close', () => {
+      if (!child.killed) child.kill('SIGTERM');
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/python/preview') {
+    const paths = getSessionPaths(url.searchParams.get('sessionId'));
+    const idx = String(Number(url.searchParams.get('index')) || 0).padStart(6, '0');
+    if (!paths) return sendJson(res, 404, { error: 'Invalid session' });
+    const imgPath = path.join(paths.output, `${idx}.png`);
+    fs.readFile(imgPath, (err, data) => {
+      if (err) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': data.length });
+      res.end(data);
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/python/download-zip') {
+    const paths = getSessionPaths(url.searchParams.get('sessionId'));
+    const folderName = String(url.searchParams.get('folderName') || 'processed').replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (!paths || !fs.existsSync(paths.output)) {
+      return sendJson(res, 404, { error: 'Outputs not found' });
+    }
+    const outFiles = fs.readdirSync(paths.output).filter((f) => f.endsWith('.png')).sort();
+    const entries = outFiles.map((f) => ({
+      name: `${folderName}/${f}`,
+      data: fs.readFileSync(path.join(paths.output, f)),
+    }));
+    const zipBuf = buildZipBuffer(entries);
+    res.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': `attachment; filename="Parasight_${folderName}.zip"`,
+      'Content-Length': zipBuf.length,
+    });
+    res.end(zipBuf);
+    return;
+  }
+
+  if (req.method === 'GET') {
+    return serveStatic(url.pathname, res);
+  }
+
+  res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Method Not Allowed');
+});
+
+server.listen(PORT, () => {
+  console.log(`Parasight running at http://localhost:${PORT}`);
+  getPythonInfo().then((pyInfo) => {
+    console.log(
+      `Python backend: ${pyInfo.bin || 'not found'} | CUDA available: ${pyInfo.probe.cudaAvailable}`
+    );
+  });
+});

@@ -1,0 +1,75 @@
+# ==========================================
+# Secrets & Environment Variables
+# ==========================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ==========================================
+# Node.js / JavaScript / TypeScript
+# ==========================================
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+
+# Build & Framework Caches
+dist/
+build/
+.next/
+.nuxt/
+out/
+.turbo/
+.cache/
+*.tsbuildinfo
+
+# ==========================================
+# Python
+# ==========================================
+# Virtual Environments
+venv/
+.venv/
+env/
+ENV/
+.virtualenv/
+
+# Bytecode & Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging & Distribution
+*.egg-info/
+.eggs/
+wheels/
+
+# ==========================================
+# Local Databases & Logs
+# ==========================================
+*.sqlite
+*.sqlite3
+*.db
+logs/
+*.log
+
+# ==========================================
+# IDEs & Operating Systems
+# ==========================================
+# VS Code & JetBrains
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.iml
+
+# OS Generated
+.DS_Store
+Thumbs.db
+exclude
