@@ -467,6 +467,7 @@ function showInputPreview(index) {
     $('folderCountPill').textContent = '0 images';
     $('folderCountPill').classList.remove('orange');
     $('processBtn').disabled = true;
+    $('processBothBtn').disabled = true;
     return;
   }
 
@@ -494,6 +495,7 @@ function showInputPreview(index) {
   $('prevInputBtn').disabled = state.inputIndex === 0;
   $('nextInputBtn').disabled = state.inputIndex >= total - 1;
   $('processBtn').disabled = state.isProcessing;
+  $('processBothBtn').disabled = state.isProcessing;
 }
 
 function cacheResultPreview(idx, data) {
@@ -587,7 +589,7 @@ function resetResultsUI() {
   $('metricFps').textContent = '--';
   $('metricMode').textContent = 'Select CPU / GPU';
   $('metricSpeedup').textContent = '--';
-  $('metricCompareSub').textContent = 'Run both to compare';
+  $('metricCompareSub').textContent = 'Use Process Both';
 }
 
 function updateEngineToggleUI() {
@@ -771,7 +773,22 @@ async function runIntegratedPipeline(activeMode, opsSnapshot) {
   };
 }
 
-async function processFolder() {
+async function runEngineOnce(activeEngine, mode, opsSnapshot, targetPresetSnapshot) {
+  if (activeEngine === 'nvidia') {
+    const summary = await runPythonPipeline(mode, opsSnapshot, targetPresetSnapshot);
+    if (!summary) return null;
+    summary.resLabel = opsSnapshot.resize && targetPresetSnapshot !== 'original'
+      ? targetPresetSnapshot.replace('x', '×')
+      : 'Original';
+    return summary;
+  }
+
+  const summary = await runIntegratedPipeline(mode, opsSnapshot);
+  summary.resLabel = `${summary.lastDims.w}×${summary.lastDims.h}`;
+  return summary;
+}
+
+async function processFolder(runBoth = false) {
   if (state.isProcessing) {
     state.cancelRequested = true;
     if (state.activeEventSource) {
@@ -788,16 +805,17 @@ async function processFolder() {
     return;
   }
 
+  const needsGpu = runBoth || state.device === 'gpu';
   if (state.engine === 'nvidia') {
     if (!state.systemInfo.pythonReady) {
       alert('Python OpenCV/PyTorch environment was not detected on this server. Switch header toggle to Integrated GPU.');
       return;
     }
-    if (state.device === 'gpu' && !state.systemInfo.cudaAvailable) {
-      alert('No NVIDIA CUDA GPU detected on this laptop. Switch the header toggle to "Integrated GPU" to run real GPU shaders on your Intel UHD Graphics, or switch to CPU to run Python OpenCV.');
+    if (needsGpu && !state.systemInfo.cudaAvailable) {
+      alert('No NVIDIA CUDA GPU detected on this laptop. Switch the header toggle to "Integrated GPU" to run real GPU shaders on your Intel UHD Graphics, or use CPU mode with Process.');
       return;
     }
-  } else if (state.device === 'gpu' && !gpuProcessor.supported) {
+  } else if (needsGpu && !gpuProcessor.supported) {
     alert('WebGL2 Integrated GPU is not available in this browser. Switch to CPU.');
     return;
   }
@@ -806,100 +824,88 @@ async function processFolder() {
   const activeMode = state.device;
   const opsSnapshot = { ...state.operations };
   const targetPresetSnapshot = state.targetPreset;
-  const sig = getRunSignature();
 
   state.isProcessing = true;
   state.cancelRequested = false;
   state.resultCache.clear();
 
-  $('processBtn').classList.add('cancel-mode');
-  $('processBtnText').textContent = 'Cancel';
+  const activeBtn = runBoth ? $('processBothBtn') : $('processBtn');
+  const activeBtnText = runBoth ? $('processBothBtnText') : $('processBtnText');
+  const otherBtn = runBoth ? $('processBtn') : $('processBothBtn');
+
+  activeBtn.classList.add('cancel-mode');
+  activeBtnText.textContent = 'Cancel';
+  otherBtn.disabled = true;
   $('uploadFolderBtn').disabled = true;
   $('progressOverlay').style.display = 'flex';
   $('outputEmpty').style.display = 'none';
   $('progressFill').style.width = '0%';
-  $('resultsModePill').textContent = `Running ${activeMode.toUpperCase()}...`;
+  $('resultsModePill').textContent = runBoth ? 'Running CPU & GPU...' : `Running ${activeMode.toUpperCase()}...`;
   $('resultsModePill').className = 'count-pill orange';
 
   try {
-    let summary;
-    if (activeEngine === 'nvidia') {
-      summary = await runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot);
-      if (!summary) return;
-      const sampleRes = opsSnapshot.resize && targetPresetSnapshot !== 'original'
-        ? targetPresetSnapshot.replace('x', '×')
-        : 'Original';
-      summary.resLabel = sampleRes;
-    } else {
-      summary = await runIntegratedPipeline(activeMode, opsSnapshot);
-      summary.resLabel = `${summary.lastDims.w}×${summary.lastDims.h}`;
-    }
+    if (runBoth) {
+      // 1. Run CPU Sequential
+      $('resultsModePill').textContent = 'Step 1/2 · Running CPU...';
+      const cpuSummary = await runEngineOnce(activeEngine, 'cpu', opsSnapshot, targetPresetSnapshot);
+      if (!cpuSummary || state.cancelRequested || cpuSummary.count === 0) return;
 
-    if (summary.count > 0) {
+      // 2. Run GPU Parallel (clears CPU cache so final preview shows GPU output)
+      state.resultCache.clear();
+      $('resultsModePill').textContent = 'Step 2/2 · Running GPU...';
+      const gpuSummary = await runEngineOnce(activeEngine, 'gpu', opsSnapshot, targetPresetSnapshot);
+      if (!gpuSummary || state.cancelRequested || gpuSummary.count === 0) return;
+
+      const count = gpuSummary.count;
+      const cpuFps = (count * 1000) / Math.max(cpuSummary.totalMs, 0.001);
+      const gpuFps = (count * 1000) / Math.max(gpuSummary.totalMs, 0.001);
+      const speedup = cpuSummary.totalMs / Math.max(gpuSummary.totalMs, 0.001);
+      const fasterPct = ((1 - gpuSummary.totalMs / Math.max(cpuSummary.totalMs, 0.001)) * 100).toFixed(1);
+      const engineLabel = activeEngine === 'nvidia' ? 'OpenCV CPU vs NVIDIA CUDA' : 'CPU vs Integrated GPU';
+
       state.hasResults = true;
       state.resultRunMeta = {
         engine: activeEngine,
-        mode: activeMode,
+        mode: 'gpu',
         ops: opsSnapshot,
         targetPreset: targetPresetSnapshot,
-        count: summary.count,
-        totalMs: summary.totalMs,
-        sessionId: summary.sessionId || null,
-        deviceName: summary.deviceName,
-        resLabel: summary.resLabel,
+        count,
+        totalMs: gpuSummary.totalMs,
+        sessionId: gpuSummary.sessionId || null,
+        deviceName: gpuSummary.deviceName,
+        resLabel: gpuSummary.resLabel,
       };
 
-      const avgMs = summary.totalMs / summary.count;
-      const fps = (summary.count * 1000) / Math.max(summary.totalMs, 0.001);
-
-      const engineLabel = activeEngine === 'nvidia'
-        ? (activeMode === 'gpu' ? 'NVIDIA CUDA' : 'OpenCV C++ (CPU)')
-        : (activeMode === 'gpu' ? 'Integrated GPU' : 'CPU Sequential');
-
-      $('resultsModePill').textContent = engineLabel;
+      $('resultsModePill').textContent = 'CPU vs GPU';
       $('resultsModePill').className = 'count-pill green';
 
-      $('metricCount').textContent = `${summary.count}`;
-      $('metricRes').textContent = summary.resLabel;
-      $('metricTime').textContent = formatDuration(summary.totalMs);
-      $('metricPerImg').textContent = `${avgMs.toFixed(2)} ms / img`;
-      $('metricFps').textContent = `${fps.toFixed(1)} FPS`;
-      $('metricMode').textContent = engineLabel;
+      $('metricCount').textContent = `${count}`;
+      $('metricRes').textContent = gpuSummary.resLabel;
+      $('metricTime').textContent = formatDuration(gpuSummary.totalMs);
+      $('metricPerImg').textContent = `CPU ${formatDuration(cpuSummary.totalMs)}`;
+      $('metricFps').textContent = `${gpuFps.toFixed(1)} FPS`;
+      $('metricMode').textContent = `CPU ${cpuFps.toFixed(1)} FPS`;
+      $('metricSpeedup').textContent = `${speedup.toFixed(2)}×`;
+      $('metricCompareSub').textContent = `${fasterPct}% faster on GPU`;
 
-      let pairedSpeedup = null;
-      if (!state.cancelRequested) {
-        const entry = state.comparisons.get(sig) || {};
-        entry[activeMode] = { totalMs: summary.totalMs, fps };
-        state.comparisons.set(sig, entry);
-
-        if (entry.cpu && entry.gpu) {
-          pairedSpeedup = entry.cpu.totalMs / Math.max(entry.gpu.totalMs, 0.001);
-          $('metricSpeedup').textContent = `${pairedSpeedup.toFixed(2)}×`;
-          $('metricCompareSub').textContent = `CPU ${formatDuration(entry.cpu.totalMs)} · GPU ${formatDuration(entry.gpu.totalMs)}`;
-        } else {
-          const other = activeMode === 'gpu' ? 'CPU' : 'GPU';
-          $('metricSpeedup').textContent = activeMode.toUpperCase();
-          $('metricCompareSub').textContent = `Switch to ${other} to compare`;
-        }
-      }
-
-      const initialIdx = state.inputIndex < summary.count ? state.inputIndex : 0;
+      const initialIdx = state.inputIndex < count ? state.inputIndex : 0;
       await showResultPreview(initialIdx);
 
-      // Save detailed entry to persistent History
       const resp = await fetch('/api/benchmarks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           folderName: state.folderName || 'Selected Files',
-          imageCount: summary.count,
-          mode: activeMode.toUpperCase(),
+          imageCount: count,
+          mode: 'COMPARE',
           engine: engineLabel,
-          deviceName: summary.deviceName,
-          resolution: summary.resLabel,
+          deviceName: gpuSummary.deviceName,
+          resolution: gpuSummary.resLabel,
           operations: getOpsLabels(opsSnapshot),
-          totalMs: summary.totalMs,
-          speedup: pairedSpeedup,
+          totalMs: gpuSummary.totalMs,
+          cpuTotalMs: cpuSummary.totalMs,
+          gpuTotalMs: gpuSummary.totalMs,
+          speedup,
         }),
       });
       if (resp.ok) {
@@ -907,6 +913,66 @@ async function processFolder() {
         state.history = data.history || [];
         renderHistoryModal();
       }
+      return;
+    }
+
+    // Single-Mode Run (CPU OR GPU — no speedup calculation)
+    const summary = await runEngineOnce(activeEngine, activeMode, opsSnapshot, targetPresetSnapshot);
+    if (!summary || summary.count === 0) return;
+
+    state.hasResults = true;
+    state.resultRunMeta = {
+      engine: activeEngine,
+      mode: activeMode,
+      ops: opsSnapshot,
+      targetPreset: targetPresetSnapshot,
+      count: summary.count,
+      totalMs: summary.totalMs,
+      sessionId: summary.sessionId || null,
+      deviceName: summary.deviceName,
+      resLabel: summary.resLabel,
+    };
+
+    const avgMs = summary.totalMs / summary.count;
+    const fps = (summary.count * 1000) / Math.max(summary.totalMs, 0.001);
+    const engineLabel = activeEngine === 'nvidia'
+      ? (activeMode === 'gpu' ? 'NVIDIA CUDA' : 'OpenCV C++ (CPU)')
+      : (activeMode === 'gpu' ? 'Integrated GPU' : 'CPU Sequential');
+
+    $('resultsModePill').textContent = engineLabel;
+    $('resultsModePill').className = 'count-pill green';
+
+    $('metricCount').textContent = `${summary.count}`;
+    $('metricRes').textContent = summary.resLabel;
+    $('metricTime').textContent = formatDuration(summary.totalMs);
+    $('metricPerImg').textContent = `${avgMs.toFixed(2)} ms / img`;
+    $('metricFps').textContent = `${fps.toFixed(1)} FPS`;
+    $('metricMode').textContent = engineLabel;
+    $('metricSpeedup').textContent = '—';
+    $('metricCompareSub').textContent = 'Single mode run';
+
+    const initialIdx = state.inputIndex < summary.count ? state.inputIndex : 0;
+    await showResultPreview(initialIdx);
+
+    const resp = await fetch('/api/benchmarks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        folderName: state.folderName || 'Selected Files',
+        imageCount: summary.count,
+        mode: activeMode.toUpperCase(),
+        engine: engineLabel,
+        deviceName: summary.deviceName,
+        resolution: summary.resLabel,
+        operations: getOpsLabels(opsSnapshot),
+        totalMs: summary.totalMs,
+        speedup: null,
+      }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      state.history = data.history || [];
+      renderHistoryModal();
     }
   } catch (err) {
     alert(err.message || 'Processing error');
@@ -915,8 +981,11 @@ async function processFolder() {
     state.isProcessing = false;
     state.cancelRequested = false;
     $('processBtn').classList.remove('cancel-mode');
+    $('processBothBtn').classList.remove('cancel-mode');
     $('processBtnText').textContent = 'Process';
+    $('processBothBtnText').textContent = 'Process Both';
     $('processBtn').disabled = state.files.length === 0;
+    $('processBothBtn').disabled = state.files.length === 0;
     $('uploadFolderBtn').disabled = false;
   }
 }
@@ -1022,12 +1091,8 @@ function renderHistoryModal() {
     .map((raw) => {
       const folderName = raw.folderName || raw.fileName || 'Folder';
       const imageCount = Number(raw.imageCount || raw.iterations || 1);
-      const mode = raw.mode || (raw.gpuMs > 0 ? 'GPU' : 'CPU');
-      const totalMs = Number(
-        raw.totalMs ?? (mode === 'GPU' ? raw.gpuMs : raw.cpuMs) ?? 0
-      );
-      const msPerImg = Number(raw.msPerImg ?? (totalMs / Math.max(1, imageCount)));
-      const fps = Number(raw.fps ?? ((imageCount * 1000) / Math.max(0.001, totalMs)));
+      const mode = raw.mode || (raw.gpuMs > 0 && raw.cpuMs > 0 ? 'COMPARE' : raw.gpuMs > 0 ? 'GPU' : 'CPU');
+      const isCompare = mode === 'COMPARE';
       const engine = raw.engine || (mode === 'GPU' ? 'Integrated GPU' : 'CPU Sequential');
       const deviceName = raw.deviceName || raw.gpuRenderer || engine;
       const resolution = raw.resolution || (raw.width && raw.height ? `${raw.width}×${raw.height}` : 'Original');
@@ -1041,8 +1106,60 @@ function renderHistoryModal() {
       const opsStr = Array.isArray(raw.operations) && raw.operations.length
         ? raw.operations.join(', ')
         : 'None';
+
+      if (isCompare) {
+        const cpuTotal = Number(raw.cpuTotalMs ?? raw.cpuMs ?? 0);
+        const gpuTotal = Number(raw.gpuTotalMs ?? raw.gpuMs ?? raw.totalMs ?? 0);
+        const cpuPerImg = Number(raw.cpuMsPerImg ?? (cpuTotal / Math.max(1, imageCount)));
+        const gpuPerImg = Number(raw.gpuMsPerImg ?? (gpuTotal / Math.max(1, imageCount)));
+        const gpuFps = Number(raw.gpuFps ?? ((imageCount * 1000) / Math.max(0.001, gpuTotal)));
+        const speedupText = raw.speedup ? `${raw.speedup}×` : `${(cpuTotal / Math.max(0.001, gpuTotal)).toFixed(2)}×`;
+
+        return `
+          <div class="history-entry">
+            <div class="history-entry-top">
+              <div class="history-folder">
+                <span>${escapeHtml(folderName)}</span>
+                <span class="count-pill green">CPU vs GPU · ${escapeHtml(engine)}</span>
+              </div>
+              <span class="history-time">${escapeHtml(timeStr)}</span>
+            </div>
+            <div class="history-metrics-row">
+              <div class="hm-item">
+                <div class="hm-k">Images</div>
+                <div class="hm-v">${imageCount}</div>
+              </div>
+              <div class="hm-item">
+                <div class="hm-k">CPU Time</div>
+                <div class="hm-v">${formatDuration(cpuTotal)} <span style="font-size:10px;color:var(--text-secondary);">(${cpuPerImg.toFixed(1)}ms)</span></div>
+              </div>
+              <div class="hm-item">
+                <div class="hm-k">GPU Time</div>
+                <div class="hm-v">${formatDuration(gpuTotal)} <span style="font-size:10px;color:var(--text-secondary);">(${gpuPerImg.toFixed(1)}ms)</span></div>
+              </div>
+              <div class="hm-item">
+                <div class="hm-k">GPU Rate</div>
+                <div class="hm-v">${gpuFps.toFixed(1)} FPS</div>
+              </div>
+              <div class="hm-item">
+                <div class="hm-k">Speedup</div>
+                <div class="hm-v" style="color:var(--accent-orange);">${speedupText}</div>
+              </div>
+            </div>
+            <div class="history-meta-line">
+              <span><strong>Operations:</strong> ${escapeHtml(opsStr)} (${escapeHtml(resolution)})</span>
+              <span><strong>Device:</strong> ${escapeHtml(deviceName)}</span>
+            </div>
+          </div>
+        `;
+      }
+
+      const totalMs = Number(
+        raw.totalMs ?? (mode === 'GPU' ? raw.gpuMs : raw.cpuMs) ?? 0
+      );
+      const msPerImg = Number(raw.msPerImg ?? (totalMs / Math.max(1, imageCount)));
+      const fps = Number(raw.fps ?? ((imageCount * 1000) / Math.max(0.001, totalMs)));
       const pillClass = mode === 'GPU' ? 'orange' : '';
-      const speedupText = raw.speedup ? `${raw.speedup}×` : '—';
 
       return `
         <div class="history-entry">
@@ -1072,7 +1189,7 @@ function renderHistoryModal() {
             </div>
             <div class="hm-item">
               <div class="hm-k">Speedup</div>
-              <div class="hm-v">${speedupText}</div>
+              <div class="hm-v">—</div>
             </div>
           </div>
           <div class="history-meta-line">
@@ -1262,7 +1379,8 @@ async function init() {
     });
   });
 
-  $('processBtn').addEventListener('click', processFolder);
+  $('processBtn').addEventListener('click', () => processFolder(false));
+  $('processBothBtn').addEventListener('click', () => processFolder(true));
   $('saveFolderBtn').addEventListener('click', saveWholeFolder);
 
   updateOperationUI();

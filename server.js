@@ -286,13 +286,18 @@ const server = http.createServer(async (req, res) => {
       const raw = await readRequestBody(req, 128 * 1024);
       const entry = JSON.parse(raw);
       const count = Math.max(1, Number(entry.imageCount) || 1);
+      const mode = String(entry.mode || 'GPU').toUpperCase();
       const totalMs = Math.max(0.001, Number(entry.totalMs) || 0);
+      const isCompare = mode === 'COMPARE';
+      const cpuTotalMs = isCompare ? Math.max(0.001, Number(entry.cpuTotalMs) || 0) : null;
+      const gpuTotalMs = isCompare ? Math.max(0.001, Number(entry.gpuTotalMs) || 0) : null;
+
       const record = {
         id: Date.now(),
         timestamp: new Date().toISOString(),
         folderName: String(entry.folderName || 'Selected Folder').slice(0, 80),
         imageCount: count,
-        mode: String(entry.mode || 'GPU').toUpperCase(),
+        mode,
         engine: String(entry.engine || 'Integrated GPU').slice(0, 60),
         deviceName: String(entry.deviceName || '').slice(0, 120),
         resolution: String(entry.resolution || 'Original').slice(0, 40),
@@ -300,7 +305,13 @@ const server = http.createServer(async (req, res) => {
         totalMs: +totalMs.toFixed(2),
         msPerImg: +(totalMs / count).toFixed(2),
         fps: +((count * 1000) / totalMs).toFixed(1),
-        speedup: entry.speedup ? +Number(entry.speedup).toFixed(2) : null,
+        cpuTotalMs: cpuTotalMs !== null ? +cpuTotalMs.toFixed(2) : null,
+        gpuTotalMs: gpuTotalMs !== null ? +gpuTotalMs.toFixed(2) : null,
+        cpuMsPerImg: cpuTotalMs !== null ? +(cpuTotalMs / count).toFixed(2) : null,
+        gpuMsPerImg: gpuTotalMs !== null ? +(gpuTotalMs / count).toFixed(2) : null,
+        cpuFps: cpuTotalMs !== null ? +((count * 1000) / cpuTotalMs).toFixed(1) : null,
+        gpuFps: gpuTotalMs !== null ? +((count * 1000) / gpuTotalMs).toFixed(1) : null,
+        speedup: isCompare && cpuTotalMs && gpuTotalMs ? +(cpuTotalMs / gpuTotalMs).toFixed(2) : null,
       };
       const updated = [record, ...readHistory()];
       writeHistory(updated);

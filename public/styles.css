@@ -775,6 +775,37 @@ select {
   box-shadow: none;
 }
 
+.btn-process-both {
+  height: 40px;
+  padding: 0 16px;
+  border-radius: 9px;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.btn-process-both:hover:not(:disabled) {
+  background-color: var(--border-subtle);
+  border-color: var(--border-hover);
+}
+
+.btn-process-both:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.btn-process-both.cancel-mode {
+  background-color: #EF4444;
+  border-color: #EF4444;
+  color: #FFFFFF;
+}
+
 /* -------------------------------------------------------------
    RIGHT PANEL BOTTOM: CLEAN RESULTS METRICS
    ------------------------------------------------------------- */
