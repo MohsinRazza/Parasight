@@ -439,8 +439,8 @@ const PREFS_STORAGE_KEY = 'parasight_prefs_v1';
 
 const state = {
   isDark: false,
-  activePage: 'workspace', // 'workspace' | 'history' | 'graphs'
-  selectedGraphRunId: null,
+  activePage: 'workspace', // 'workspace' | 'history'
+  selectedHistoryId: null,
   graphScale: 'linear', // 'linear' | 'log'
   engine: 'integrated', // 'integrated' | 'nvidia'
   systemInfo: {
@@ -1329,9 +1329,8 @@ async function processFolder(runBoth = false) {
       if (resp.ok) {
         const data = await resp.json();
         state.history = data.history || [];
-        state.selectedGraphRunId = state.history[0]?.id ?? null;
+        state.selectedHistoryId = state.history[0]?.id ?? null;
         renderHistoryPage();
-        if (state.activePage === 'graphs') renderGraphsPage();
       }
       return;
     }
@@ -1398,9 +1397,8 @@ async function processFolder(runBoth = false) {
     if (resp.ok) {
       const data = await resp.json();
       state.history = data.history || [];
-      state.selectedGraphRunId = state.history[0]?.id ?? null;
+      state.selectedHistoryId = state.history[0]?.id ?? null;
       renderHistoryPage();
-      if (state.activePage === 'graphs') renderGraphsPage();
     }
   } catch (err) {
     alert(err.message || 'Processing error');
@@ -1508,18 +1506,17 @@ async function saveWholeFolder() {
 }
 
 function showPage(page) {
-  state.activePage = page;
-  $('workspaceGrid').style.display = page === 'workspace' ? 'grid' : 'none';
-  $('historyPage').style.display = page === 'history' ? 'flex' : 'none';
-  $('graphsPage').style.display = page === 'graphs' ? 'flex' : 'none';
-  $('historyBtn').classList.toggle('active', page === 'history');
-  $('graphsBtn').classList.toggle('active', page === 'graphs');
+  const isHistory = page === 'history';
+  state.activePage = isHistory ? 'history' : 'workspace';
+  $('workspaceGrid').style.display = isHistory ? 'none' : 'grid';
+  $('historyPage').style.display = isHistory ? 'flex' : 'none';
+  $('historyBtnDefault').style.display = isHistory ? 'none' : 'inline-flex';
+  $('historyBtnBack').style.display = isHistory ? 'inline-flex' : 'none';
+  $('historyBtn').title = isHistory ? 'Back to Workspace' : 'View Processing History & Graphs';
   hideGraphTooltip();
 
-  if (page === 'history') {
-    renderHistoryPage();
-  } else if (page === 'graphs') {
-    renderGraphsPage();
+  if (isHistory) {
+    renderHistoryPage(true);
   }
 }
 
@@ -1531,20 +1528,12 @@ function closeHistoryPage() {
   showPage('workspace');
 }
 
-function openGraphsPage() {
-  showPage('graphs');
-}
-
-function closeGraphsPage() {
-  showPage('workspace');
-}
-
 function applyThemeUI() {
   $('spaShell').classList.toggle('dark-theme', state.isDark);
   $('iconMoon').style.display = state.isDark ? 'none' : 'block';
   $('iconSun').style.display = state.isDark ? 'block' : 'none';
-  if (state.activePage === 'graphs') {
-    renderGraphsPage();
+  if (state.activePage === 'history') {
+    renderSelectedHistoryDetails();
   }
 }
 
@@ -1670,73 +1659,6 @@ function formatAxisMs(v) {
   if (v >= 10) return v.toFixed(1);
   if (v >= 1) return v.toFixed(2);
   return v.toFixed(2);
-}
-
-function renderGraphsPage() {
-  const select = $('graphRunSelect');
-  const kpiRow = $('graphsKpiRow');
-  const grid = $('graphsGrid');
-  const empty = $('graphsEmptyState');
-  chartHitMaps.hoverIdx = null;
-  const tip = $('graphsTooltip');
-  if (tip) tip.style.display = 'none';
-
-  if (!state.history.length) {
-    select.innerHTML = '<option value="">No runs recorded</option>';
-    select.disabled = true;
-    kpiRow.style.display = 'none';
-    grid.style.display = 'none';
-    empty.style.display = 'block';
-    chartHitMaps.perImage = null;
-    chartHitMaps.comparison = null;
-    chartHitMaps.activeRun = null;
-    return;
-  }
-
-  select.disabled = false;
-  kpiRow.style.display = 'grid';
-  grid.style.display = 'grid';
-  empty.style.display = 'none';
-
-  // Ensure selectedGraphRunId points to a valid record (default to latest run)
-  if (!state.history.some((h) => String(h.id) === String(state.selectedGraphRunId))) {
-    state.selectedGraphRunId = state.history[0].id;
-  }
-
-  select.innerHTML = state.history
-    .map((h, idx) => {
-      const r = normalizeRunRecord(h);
-      const t = new Date(h.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const tag = r.isCompare ? 'CPU vs GPU' : `${r.mode} · ${r.execType}`;
-      const label = `${idx === 0 ? 'Latest · ' : ''}${r.folderName} (${r.imageCount} imgs · ${tag} · ${t})`;
-      const sel = String(h.id) === String(state.selectedGraphRunId) ? 'selected' : '';
-      return `<option value="${escapeHtml(h.id)}" ${sel}>${escapeHtml(label)}</option>`;
-    })
-    .join('');
-
-  document.querySelectorAll('#graphScaleToggle .seg-toggle-btn').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.scale === state.graphScale);
-  });
-
-  const selectedRaw = state.history.find((h) => String(h.id) === String(state.selectedGraphRunId)) || state.history[0];
-  const run = normalizeRunRecord(selectedRaw);
-  chartHitMaps.activeRun = run;
-
-  // Update KPI strip for single vs compare runs
-  if (run.isCompare) {
-    $('graphStatMode').textContent = `Compare (${run.execType})`;
-    $('graphStatLatency').textContent = `${run.gpuMsPerImg.toFixed(2)} vs ${run.cpuMsPerImg.toFixed(2)} ms`;
-    $('graphStatThroughput').textContent = `${run.gpuFps.toFixed(1)} vs ${run.cpuFps.toFixed(1)} FPS`;
-    $('graphStatCompare').textContent = run.speedup ? `${run.speedup.toFixed(2)}× GPU Speedup` : 'CPU vs GPU';
-  } else {
-    $('graphStatMode').textContent = `${run.mode} · ${run.execType}`;
-    $('graphStatLatency').textContent = `${run.msPerImg.toFixed(2)} ms / img`;
-    $('graphStatThroughput').textContent = `${run.fps.toFixed(1)} FPS`;
-    $('graphStatCompare').textContent = `${run.imageCount} imgs (${run.raw.resolution || 'Original'})`;
-  }
-
-  drawPerImageChart(run, null);
-  drawComparisonChart(run);
 }
 
 function drawPerImageChart(run, hoverSampleIdx = null) {
@@ -2356,176 +2278,185 @@ function attachChartTooltips() {
   cmpCanvas.addEventListener('mouseleave', hideGraphTooltip);
 }
 
-function renderHistoryPage() {
+function renderHistoryPage(autoSelectLatest = false) {
   $('historyCountTag').textContent = String(state.history.length);
-  const list = $('historyList');
-
-  // Compute summary strip across all recorded runs
-  let totalImages = 0;
-  let bestSpeedup = 0;
-  let peakFps = 0;
-
-  for (const raw of state.history) {
-    const count = Number(raw.imageCount || raw.iterations || 1);
-    totalImages += count;
-    if (raw.speedup && Number(raw.speedup) > bestSpeedup) {
-      bestSpeedup = Number(raw.speedup);
-    }
-    const fpsCandidate = Number(
-      raw.gpuFps ?? raw.fps ?? ((count * 1000) / Math.max(0.001, Number(raw.totalMs ?? raw.gpuMs ?? raw.cpuMs ?? 1)))
-    );
-    if (fpsCandidate > peakFps) peakFps = fpsCandidate;
-  }
-
-  $('histStatRuns').textContent = String(state.history.length);
-  $('histStatImages').textContent = String(totalImages);
-  $('histStatSpeedup').textContent = bestSpeedup > 0 ? `${bestSpeedup.toFixed(2)}×` : '—';
-  $('histStatFps').textContent = peakFps > 0 ? `${peakFps.toFixed(1)} FPS` : '—';
+  const emptyEl = $('historyEmptyState');
+  const layoutEl = $('historyLayout');
+  const listEl = $('historyList');
 
   if (!state.history.length) {
-    list.innerHTML = '<div class="history-empty">No folders have been processed yet. Click <strong>Back</strong>, upload a folder, and click <strong>Process</strong> or <strong>Process Both</strong> to record detailed execution history.</div>';
+    state.selectedHistoryId = null;
+    emptyEl.style.display = 'block';
+    layoutEl.style.display = 'none';
+    $('historySidebarMeta').textContent = '0 runs';
+    listEl.innerHTML = '';
+    chartHitMaps.perImage = null;
+    chartHitMaps.comparison = null;
+    chartHitMaps.activeRun = null;
+    chartHitMaps.hoverIdx = null;
     return;
   }
 
-  list.innerHTML = state.history
-    .map((raw) => {
-      const folderName = raw.folderName || raw.fileName || 'Folder';
-      const imageCount = Number(raw.imageCount || raw.iterations || 1);
-      const mode = raw.mode || (raw.gpuMs > 0 && raw.cpuMs > 0 ? 'COMPARE' : raw.gpuMs > 0 ? 'GPU' : 'CPU');
-      const isCompare = mode === 'COMPARE';
-      const execType = raw.executionType || 'Parallel';
-      const engine = raw.engine || (mode === 'GPU' ? 'Integrated GPU' : 'CPU Sequential');
-      const deviceName = raw.deviceName || raw.gpuRenderer || engine;
-      const resolution = raw.resolution || (raw.width && raw.height ? `${raw.width}×${raw.height}` : 'Original');
+  emptyEl.style.display = 'none';
+  layoutEl.style.display = 'grid';
 
-      const timeStr = new Date(raw.timestamp).toLocaleString([], {
-        year: 'numeric',
-        month: 'short',
-        day: 'numeric',
+  if (
+    autoSelectLatest ||
+    !state.history.some((h) => String(h.id) === String(state.selectedHistoryId))
+  ) {
+    state.selectedHistoryId = state.history[0].id;
+  }
+
+  const totalImages = state.history.reduce(
+    (sum, raw) => sum + Number(raw.imageCount || raw.iterations || 1),
+    0
+  );
+  $('historySidebarMeta').textContent = `${state.history.length} ${state.history.length === 1 ? 'run' : 'runs'} · ${totalImages} imgs`;
+
+  listEl.innerHTML = state.history
+    .map((raw, idx) => {
+      const r = normalizeRunRecord(raw);
+      const isSelected = String(r.id) === String(state.selectedHistoryId);
+      const timeStr = new Date(raw.timestamp).toLocaleTimeString([], {
         hour: '2-digit',
         minute: '2-digit',
       });
-      const opsArr = Array.isArray(raw.operations) && raw.operations.length ? raw.operations : [];
-      const opsPillsHtml = opsArr.length
-        ? opsArr.map((op) => `<span class="history-op-pill">${escapeHtml(op)}</span>`).join('')
-        : '<span class="history-op-pill">None</span>';
-
-      if (isCompare) {
-        const cpuTotal = Number(raw.cpuTotalMs ?? raw.cpuMs ?? 0);
-        const gpuTotal = Number(raw.gpuTotalMs ?? raw.gpuMs ?? raw.totalMs ?? 0);
-        const cpuPerImg = Number(raw.cpuMsPerImg ?? (cpuTotal / Math.max(1, imageCount)));
-        const gpuPerImg = Number(raw.gpuMsPerImg ?? (gpuTotal / Math.max(1, imageCount)));
-        const cpuFps = Number(raw.cpuFps ?? ((imageCount * 1000) / Math.max(0.001, cpuTotal)));
-        const gpuFps = Number(raw.gpuFps ?? ((imageCount * 1000) / Math.max(0.001, gpuTotal)));
-        const speedupVal = raw.speedup ? Number(raw.speedup) : (cpuTotal / Math.max(0.001, gpuTotal));
-        const fasterPct = cpuTotal > 0 ? ((1 - gpuTotal / cpuTotal) * 100).toFixed(1) : '0.0';
-
-        return `
-          <div class="history-entry">
-            <div class="history-entry-top">
-              <div class="history-folder">
-                <span>${escapeHtml(folderName)}</span>
-                <span class="count-pill green">CPU vs GPU · ${escapeHtml(execType)} · ${escapeHtml(engine)}</span>
-              </div>
-              <span class="history-time">${escapeHtml(timeStr)}</span>
-            </div>
-            <div class="history-metrics-row">
-              <div class="hm-item">
-                <div class="hm-k">Batch Workload</div>
-                <div class="hm-v">${imageCount} images</div>
-                <div class="hm-sub">${escapeHtml(resolution)}</div>
-              </div>
-              <div class="hm-item">
-                <div class="hm-k">CPU Execution</div>
-                <div class="hm-v">${formatDuration(cpuTotal)}</div>
-                <div class="hm-sub">${cpuPerImg.toFixed(2)} ms/img · ${cpuFps.toFixed(1)} FPS</div>
-              </div>
-              <div class="hm-item">
-                <div class="hm-k">GPU Execution</div>
-                <div class="hm-v">${formatDuration(gpuTotal)}</div>
-                <div class="hm-sub">${gpuPerImg.toFixed(2)} ms/img · ${gpuFps.toFixed(1)} FPS</div>
-              </div>
-              <div class="hm-item">
-                <div class="hm-k">Throughput Gain</div>
-                <div class="hm-v">${gpuFps.toFixed(1)} FPS</div>
-                <div class="hm-sub">vs ${cpuFps.toFixed(1)} FPS on CPU</div>
-              </div>
-              <div class="hm-item">
-                <div class="hm-k">Speedup</div>
-                <div class="hm-v" style="color:var(--accent-orange);">${speedupVal.toFixed(2)}×</div>
-                <div class="hm-sub">${fasterPct}% faster on GPU</div>
-              </div>
-            </div>
-            <div class="history-meta-line">
-              <div class="history-ops-badges">
-                <strong>Operations:</strong>
-                ${opsPillsHtml}
-              </div>
-              <div class="history-devices-row">
-                <span><strong>CPU Device:</strong> ${escapeHtml(raw.cpuDeviceName || `${state.systemInfo.cpuModel} (${state.systemInfo.cpuCores} cores)`)}</span>
-                <span><strong>GPU Device:</strong> ${escapeHtml(raw.gpuDeviceName || deviceName)}</span>
-              </div>
-            </div>
-          </div>
-        `;
-      }
-
-      const totalMs = Number(
-        raw.totalMs ?? (mode === 'GPU' ? raw.gpuMs : raw.cpuMs) ?? 0
-      );
-      const msPerImg = Number(raw.msPerImg ?? (totalMs / Math.max(1, imageCount)));
-      const fps = Number(raw.fps ?? ((imageCount * 1000) / Math.max(0.001, totalMs)));
-      const pillClass = mode === 'GPU' ? 'orange' : '';
+      const badgeClass = r.isCompare ? 'green' : r.mode === 'GPU' ? 'orange' : 'blue';
+      const badgeText = r.isCompare ? 'BOTH' : r.mode;
+      const kpiText = r.isCompare
+        ? `${r.speedup ? `${r.speedup.toFixed(2)}×` : '—'} · ${r.gpuMsPerImg.toFixed(2)} ms GPU`
+        : `${r.msPerImg.toFixed(2)} ms/img · ${r.fps.toFixed(1)} FPS`;
+      const resText = raw.resolution || 'Original';
 
       return `
-        <div class="history-entry">
-          <div class="history-entry-top">
-            <div class="history-folder">
-              <span>${escapeHtml(folderName)}</span>
-              <span class="count-pill ${pillClass}">${escapeHtml(mode)} · ${escapeHtml(execType)} · ${escapeHtml(engine)}</span>
-            </div>
-            <span class="history-time">${escapeHtml(timeStr)}</span>
+        <button type="button" class="history-run-item ${isSelected ? 'active' : ''}" data-run-id="${escapeHtml(r.id)}">
+          <div class="hri-top">
+            <span class="hri-folder">${idx === 0 ? '● ' : ''}${escapeHtml(r.folderName)}</span>
+            <span class="hri-badge ${badgeClass}">${escapeHtml(badgeText)}</span>
           </div>
-          <div class="history-metrics-row">
-            <div class="hm-item">
-              <div class="hm-k">Batch Workload</div>
-              <div class="hm-v">${imageCount} images</div>
-              <div class="hm-sub">${escapeHtml(resolution)}</div>
-            </div>
-            <div class="hm-item">
-              <div class="hm-k">Total Time</div>
-              <div class="hm-v">${formatDuration(totalMs)}</div>
-              <div class="hm-sub">${escapeHtml(mode)} ${escapeHtml(execType)}</div>
-            </div>
-            <div class="hm-item">
-              <div class="hm-k">Latency / Image</div>
-              <div class="hm-v">${msPerImg.toFixed(2)} ms</div>
-              <div class="hm-sub">Average per frame</div>
-            </div>
-            <div class="hm-item">
-              <div class="hm-k">Throughput</div>
-              <div class="hm-v">${fps.toFixed(1)} FPS</div>
-              <div class="hm-sub">Frames per second</div>
-            </div>
-            <div class="hm-item">
-              <div class="hm-k">Speedup</div>
-              <div class="hm-v">—</div>
-              <div class="hm-sub">Single mode run</div>
-            </div>
+          <div class="hri-sub">
+            <span>${r.imageCount} imgs · ${escapeHtml(resText)}</span>
+            <span>${escapeHtml(timeStr)}</span>
           </div>
-          <div class="history-meta-line">
-            <div class="history-ops-badges">
-              <strong>Operations:</strong>
-              ${opsPillsHtml}
-            </div>
-            <div class="history-devices-row">
-              <span><strong>${escapeHtml(mode)} Device:</strong> ${escapeHtml(deviceName)}</span>
-            </div>
-          </div>
-        </div>
+          <div class="hri-kpi">${escapeHtml(kpiText)}</div>
+        </button>
       `;
     })
     .join('');
+
+  renderSelectedHistoryDetails();
+}
+
+function renderSelectedHistoryDetails() {
+  if (!state.history.length) return;
+  const raw =
+    state.history.find((h) => String(h.id) === String(state.selectedHistoryId)) ||
+    state.history[0];
+  const run = normalizeRunRecord(raw);
+  chartHitMaps.activeRun = run;
+  chartHitMaps.hoverIdx = null;
+  const tip = $('graphsTooltip');
+  if (tip) tip.style.display = 'none';
+
+  const resolution = raw.resolution || (raw.width && raw.height ? `${raw.width}×${raw.height}` : 'Original');
+  const timeStr = new Date(raw.timestamp).toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const opsArr = Array.isArray(raw.operations) && raw.operations.length ? raw.operations : [];
+
+  $('detailFolderTitle').textContent = run.folderName;
+  const modePill = $('detailModePill');
+  modePill.textContent = run.isCompare
+    ? `CPU vs GPU · ${run.execType} · ${run.engine}`
+    : `${run.mode} · ${run.execType} · ${run.engine}`;
+  modePill.className = `count-pill ${run.isCompare ? 'green' : run.mode === 'GPU' ? 'orange' : ''}`;
+
+  $('detailOpsBadges').innerHTML = opsArr.length
+    ? opsArr.map((op) => `<span class="history-op-pill">${escapeHtml(op)}</span>`).join('')
+    : '<span class="history-op-pill">No Filters</span>';
+  $('detailTimestamp').textContent = timeStr;
+
+  const metricsEl = $('detailMetricsGrid');
+  const devicesEl = $('detailDevicesRow');
+
+  if (run.isCompare) {
+    const speedupVal = run.speedup || (run.cpuTotalMs / Math.max(0.001, run.gpuTotalMs));
+    const fasterPct = run.cpuTotalMs > 0 ? ((1 - run.gpuTotalMs / run.cpuTotalMs) * 100).toFixed(1) : '0.0';
+    metricsEl.innerHTML = `
+      <div class="hm-item">
+        <div class="hm-k">Workload</div>
+        <div class="hm-v">${run.imageCount} images</div>
+        <div class="hm-sub">${escapeHtml(resolution)}</div>
+      </div>
+      <div class="hm-item">
+        <div class="hm-k">CPU Execution</div>
+        <div class="hm-v">${formatDuration(run.cpuTotalMs)}</div>
+        <div class="hm-sub">${run.cpuMsPerImg.toFixed(2)} ms/img · ${run.cpuFps.toFixed(1)} FPS</div>
+      </div>
+      <div class="hm-item">
+        <div class="hm-k">GPU Execution</div>
+        <div class="hm-v">${formatDuration(run.gpuTotalMs)}</div>
+        <div class="hm-sub">${run.gpuMsPerImg.toFixed(2)} ms/img · ${run.gpuFps.toFixed(1)} FPS</div>
+      </div>
+      <div class="hm-item">
+        <div class="hm-k">Throughput Gain</div>
+        <div class="hm-v">${run.gpuFps.toFixed(1)} FPS</div>
+        <div class="hm-sub">vs ${run.cpuFps.toFixed(1)} FPS on CPU</div>
+      </div>
+      <div class="hm-item">
+        <div class="hm-k">Speedup</div>
+        <div class="hm-v" style="color:var(--accent-orange);">${speedupVal.toFixed(2)}×</div>
+        <div class="hm-sub">${fasterPct}% faster on GPU</div>
+      </div>
+    `;
+    devicesEl.innerHTML = `
+      <span><strong>CPU Device:</strong> ${escapeHtml(raw.cpuDeviceName || `${state.systemInfo.cpuModel}`)}</span>
+      <span><strong>GPU Device:</strong> ${escapeHtml(raw.gpuDeviceName || raw.deviceName || run.engine)}</span>
+    `;
+  } else {
+    metricsEl.innerHTML = `
+      <div class="hm-item">
+        <div class="hm-k">Workload</div>
+        <div class="hm-v">${run.imageCount} images</div>
+        <div class="hm-sub">${escapeHtml(resolution)}</div>
+      </div>
+      <div class="hm-item">
+        <div class="hm-k">Total Time</div>
+        <div class="hm-v">${formatDuration(run.totalMs)}</div>
+        <div class="hm-sub">${escapeHtml(run.mode)} ${escapeHtml(run.execType)}</div>
+      </div>
+      <div class="hm-item">
+        <div class="hm-k">Latency / Image</div>
+        <div class="hm-v">${run.msPerImg.toFixed(2)} ms</div>
+        <div class="hm-sub">Average per frame</div>
+      </div>
+      <div class="hm-item">
+        <div class="hm-k">Throughput</div>
+        <div class="hm-v">${run.fps.toFixed(1)} FPS</div>
+        <div class="hm-sub">Frames per second</div>
+      </div>
+      <div class="hm-item">
+        <div class="hm-k">Speedup</div>
+        <div class="hm-v">—</div>
+        <div class="hm-sub">Single mode run</div>
+      </div>
+    `;
+    devicesEl.innerHTML = `
+      <span><strong>${escapeHtml(run.mode)} Device:</strong> ${escapeHtml(raw.deviceName || run.engine)}</span>
+    `;
+  }
+
+  document.querySelectorAll('#graphScaleToggle .seg-toggle-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.scale === state.graphScale);
+  });
+
+  if (state.activePage === 'history') {
+    drawPerImageChart(run, null);
+    drawComparisonChart(run);
+  }
 }
 
 function getFolderSignature(images, folderName) {
@@ -2699,7 +2630,7 @@ async function init() {
   });
   document.addEventListener('click', () => $('teamDropdown').classList.remove('open'));
 
-  // Full-Page History & Graphs Navigation
+  // Unified History & Back Navigation (Header Button toggles History <-> Back)
   $('historyBtn').addEventListener('click', () => {
     if (state.activePage === 'history') {
       closeHistoryPage();
@@ -2707,39 +2638,31 @@ async function init() {
       openHistoryPage();
     }
   });
-  $('graphsBtn').addEventListener('click', () => {
-    if (state.activePage === 'graphs') {
-      closeGraphsPage();
-    } else {
-      openGraphsPage();
-    }
-  });
-  $('backToWorkspaceBtn').addEventListener('click', closeHistoryPage);
-  $('backFromGraphsBtn').addEventListener('click', closeGraphsPage);
 
-  $('graphRunSelect').addEventListener('change', (e) => {
-    state.selectedGraphRunId = e.target.value;
-    renderGraphsPage();
+  $('historyList').addEventListener('click', (e) => {
+    const item = e.target.closest('.history-run-item');
+    if (!item) return;
+    state.selectedHistoryId = item.dataset.runId;
+    renderHistoryPage(false);
   });
 
   document.querySelectorAll('#graphScaleToggle .seg-toggle-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.graphScale = btn.dataset.scale;
-      renderGraphsPage();
+      renderSelectedHistoryDetails();
     });
   });
 
   $('clearHistoryBtn').addEventListener('click', async () => {
     await fetch('/api/benchmarks', { method: 'DELETE' });
     state.history = [];
-    state.selectedGraphRunId = null;
+    state.selectedHistoryId = null;
     renderHistoryPage();
-    if (state.activePage === 'graphs') renderGraphsPage();
   });
 
   attachChartTooltips();
   window.addEventListener('resize', () => {
-    if (state.activePage === 'graphs') renderGraphsPage();
+    if (state.activePage === 'history') renderSelectedHistoryDetails();
   });
 
   // Folder Upload & Drag/Drop

@@ -53,24 +53,25 @@
         </div>
       </div>
 
-      <!-- Right Controls: Graphs + History + Theme + Team -->
+      <!-- Right Controls: History/Back + Theme + Team -->
       <div class="header-actions">
-        <button id="graphsBtn" type="button" class="header-ctrl-btn" title="View Performance Graphs">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 3v18h18"></path>
-            <path d="m7 15 4-4 4 3 5-6"></path>
-          </svg>
-          <span>Graphs</span>
-        </button>
-
-        <button id="historyBtn" type="button" class="header-ctrl-btn" title="View Processing History">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
-            <path d="M3 3v5h5"></path>
-            <path d="M12 7v5l4 2"></path>
-          </svg>
-          <span>History</span>
-          <span id="historyCountTag" class="history-count-tag">0</span>
+        <button id="historyBtn" type="button" class="header-ctrl-btn" title="View Processing History & Graphs">
+          <span id="historyBtnDefault" class="history-btn-inner">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+              <path d="M3 3v5h5"></path>
+              <path d="M12 7v5l4 2"></path>
+            </svg>
+            <span>History</span>
+            <span id="historyCountTag" class="history-count-tag">0</span>
+          </span>
+          <span id="historyBtnBack" class="history-btn-inner" style="display:none;">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M19 12H5"></path>
+              <polyline points="12 19 5 12 12 5"></polyline>
+            </svg>
+            <span>Back</span>
+          </span>
         </button>
 
         <button id="themeBtn" type="button" class="header-ctrl-btn icon-only" title="Toggle Dark / Light Mode">
@@ -268,118 +269,78 @@
       </section>
     </main>
 
-    <!-- FULL-PAGE SPA HISTORY VIEW -->
+    <!-- UNIFIED FULL-PAGE HISTORY & GRAPHS VIEW -->
     <section id="historyPage" class="history-page" style="display:none;" aria-label="Processing History">
-      <div class="history-page-header">
-        <div class="history-page-title-group">
-          <button id="backToWorkspaceBtn" type="button" class="btn-back">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="15 18 9 12 15 6"></polyline>
-            </svg>
-            <span>Back</span>
-          </button>
-          <div>
-            <h2 class="history-page-title">Processing History</h2>
-            <p class="history-page-sub">Complete record of folder benchmarks across CPU, Integrated GPU, and NVIDIA CUDA</p>
-          </div>
-        </div>
-
-        <div class="history-summary-strip">
-          <div class="hs-pill">
-            <span class="hs-k">Total Runs</span>
-            <span id="histStatRuns" class="hs-v">0</span>
-          </div>
-          <div class="hs-pill">
-            <span class="hs-k">Images Processed</span>
-            <span id="histStatImages" class="hs-v">0</span>
-          </div>
-          <div class="hs-pill accent">
-            <span class="hs-k">Best Speedup</span>
-            <span id="histStatSpeedup" class="hs-v">—</span>
-          </div>
-          <div class="hs-pill">
-            <span class="hs-k">Peak Throughput</span>
-            <span id="histStatFps" class="hs-v">—</span>
-          </div>
-          <button id="clearHistoryBtn" type="button" class="btn-secondary">Clear History</button>
-        </div>
+      <div id="historyEmptyState" class="history-empty" style="display:none;">
+        No folders have been processed yet. Click <strong>Back</strong> in the top bar, upload a folder, and click <strong>Process</strong> or <strong>Process Both</strong> to record execution statistics and performance graphs.
       </div>
 
-      <div id="historyList" class="history-page-list"></div>
-    </section>
-
-    <!-- FULL-PAGE PERFORMANCE GRAPHS VIEW -->
-    <section id="graphsPage" class="history-page" style="display:none;" aria-label="Performance Graphs">
-      <div class="history-page-header">
-        <div class="history-page-title-group">
-          <button id="backFromGraphsBtn" type="button" class="btn-back">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="15 18 9 12 15 6"></polyline>
-            </svg>
-            <span>Back</span>
-          </button>
-          <div>
-            <h2 class="history-page-title">Performance Graphs</h2>
-            <p class="history-page-sub">Per-image execution latency and real CPU vs GPU comparative analytics</p>
-          </div>
-        </div>
-
-        <div class="graphs-controls">
-          <select id="graphRunSelect" class="chart-select" title="Select Benchmark Run"></select>
-          <div id="graphScaleToggle" class="seg-toggle" title="Y-Axis Scale">
-            <button type="button" class="seg-toggle-btn active" data-scale="linear">Linear</button>
-            <button type="button" class="seg-toggle-btn" data-scale="log">Log</button>
-          </div>
-        </div>
-      </div>
-
-      <div id="graphsKpiRow" class="graphs-kpi-row">
-        <div class="hs-pill">
-          <span class="hs-k">Run Mode</span>
-          <span id="graphStatMode" class="hs-v">—</span>
-        </div>
-        <div class="hs-pill">
-          <span class="hs-k">Latency / Image</span>
-          <span id="graphStatLatency" class="hs-v">—</span>
-        </div>
-        <div class="hs-pill">
-          <span class="hs-k">Throughput</span>
-          <span id="graphStatThroughput" class="hs-v">—</span>
-        </div>
-        <div class="hs-pill accent">
-          <span class="hs-k">Comparison / Scope</span>
-          <span id="graphStatCompare" class="hs-v">—</span>
-        </div>
-      </div>
-
-      <div id="graphsEmptyState" class="history-empty" style="display:none;">
-        No processed runs recorded yet. Click <strong>Back</strong>, upload a folder, and click <strong>Process</strong> or <strong>Process Both</strong> to record real benchmark graphs.
-      </div>
-
-      <div id="graphsGrid" class="graphs-grid">
-        <div class="chart-card">
-          <div class="chart-card-head">
+      <div id="historyLayout" class="history-layout">
+        <!-- LEFT SIDEBAR: LIST OF ALL PROCESSED RUNS -->
+        <aside class="history-sidebar">
+          <div class="history-sidebar-head">
             <div>
-              <h3 class="chart-card-title">Time Taken Per Image (ms)</h3>
-              <p id="perImageChartSub" class="chart-card-sub">Execution latency across frames</p>
+              <h2 class="history-sidebar-title">History Runs</h2>
+              <span id="historySidebarMeta" class="history-sidebar-meta">0 runs</span>
             </div>
-            <div id="perImageLegend" class="chart-legend"></div>
+            <button id="clearHistoryBtn" type="button" class="btn-secondary btn-compact" title="Clear all history">Clear</button>
           </div>
-          <div class="chart-canvas-wrap">
-            <canvas id="perImageChartCanvas"></canvas>
-          </div>
-        </div>
+          <div id="historyList" class="history-sidebar-list"></div>
+        </aside>
 
-        <div class="chart-card">
-          <div class="chart-card-head">
-            <div>
-              <h3 id="comparisonChartTitle" class="chart-card-title">CPU vs GPU Breakdown</h3>
-              <p id="comparisonChartSub" class="chart-card-sub">Comparative performance metrics</p>
+        <!-- RIGHT MAIN CONTAINER: UPPER STATISTICS + LOWER GRAPHS -->
+        <div class="history-main">
+          <!-- UPPER: SELECTED RUN STATISTICS -->
+          <div class="history-stats-panel">
+            <div class="history-detail-top">
+              <div class="history-folder">
+                <span id="detailFolderTitle">—</span>
+                <span id="detailModePill" class="count-pill">—</span>
+              </div>
+              <div class="history-detail-right">
+                <div id="detailOpsBadges" class="history-ops-badges"></div>
+                <span id="detailTimestamp" class="history-time">—</span>
+              </div>
             </div>
-            <div id="comparisonLegend" class="chart-legend"></div>
+
+            <div id="detailMetricsGrid" class="history-metrics-row"></div>
+
+            <div id="detailDevicesRow" class="history-devices-line"></div>
           </div>
-          <div class="chart-canvas-wrap">
-            <canvas id="comparisonChartCanvas"></canvas>
+
+          <!-- LOWER: SELECTED RUN GRAPHS -->
+          <div class="history-graphs-panel">
+            <div class="chart-card">
+              <div class="chart-card-head">
+                <div>
+                  <h3 class="chart-card-title">Time Taken Per Image (ms)</h3>
+                  <p id="perImageChartSub" class="chart-card-sub">Execution latency across frames</p>
+                </div>
+                <div class="chart-head-right">
+                  <div id="perImageLegend" class="chart-legend"></div>
+                  <div id="graphScaleToggle" class="seg-toggle" title="Y-Axis Scale">
+                    <button type="button" class="seg-toggle-btn active" data-scale="linear">Linear</button>
+                    <button type="button" class="seg-toggle-btn" data-scale="log">Log</button>
+                  </div>
+                </div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="perImageChartCanvas"></canvas>
+              </div>
+            </div>
+
+            <div class="chart-card">
+              <div class="chart-card-head">
+                <div>
+                  <h3 id="comparisonChartTitle" class="chart-card-title">CPU vs GPU Breakdown</h3>
+                  <p id="comparisonChartSub" class="chart-card-sub">Comparative performance metrics</p>
+                </div>
+                <div id="comparisonLegend" class="chart-legend"></div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="comparisonChartCanvas"></canvas>
+              </div>
+            </div>
           </div>
         </div>
       </div>
