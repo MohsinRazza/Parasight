@@ -226,9 +226,9 @@ class WebGLImageProcessor {
 
   processBitmap(bitmap, dstW, dstH, ops, readOutput = false) {
     const gl = this.gl;
+    const t0 = performance.now();
     this.ensureTargets(dstW, dstH);
 
-    const t0 = performance.now();
     gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
@@ -315,10 +315,10 @@ class WebGLImageProcessor {
       return { elapsedMs, results };
     }
 
+    const t0 = performance.now();
     this.ensureBatchSlots(count, firstW, firstH);
     const activeOutputs = new Array(count);
 
-    const t0 = performance.now();
     for (let i = 0; i < count; i++) {
       const { bitmap } = items[i];
       const slot = this.batchSlots[i];
@@ -723,12 +723,12 @@ function resetResultsUI() {
   $('resultsModePill').textContent = 'Waiting';
   $('resultsModePill').className = 'count-pill';
 
-  $('metricCount').textContent = '--';
-  $('metricRes').textContent = 'No batch yet';
   $('metricTime').textContent = '--';
-  $('metricPerImg').textContent = '-- ms / img';
+  $('metricWallSub').textContent = 'End-to-end stopwatch';
+  $('metricCompute').textContent = '--';
+  $('metricComputeSub').textContent = 'Kernel / CPU time';
   $('metricFps').textContent = '--';
-  $('metricMode').textContent = 'Select CPU / GPU';
+  $('metricMode').textContent = 'Frames / sec';
   $('metricSpeedup').textContent = '--';
   $('metricCompareSub').textContent = 'Use Process Both';
 }
@@ -898,7 +898,9 @@ function computeSeriesStats(values) {
 
 async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot, isParallel) {
   const total = state.files.length;
+  const tUploadStart = performance.now();
   const sessionId = await ensurePythonSessionUploaded();
+  const uploadMs = performance.now() - tUploadStart;
   if (state.cancelRequested) return null;
 
   const execLabel = isParallel ? 'Parallel' : 'Sequential';
@@ -931,10 +933,13 @@ async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot, 
         es.close();
         state.activeEventSource = null;
         const perArr = Array.isArray(msg.perImageMs) ? msg.perImageMs : [];
+        const clientWallMs = performance.now() - tWallStart;
+        const pythonWallMs = Number(msg.wallMs) || 0;
         resolve({
           count: msg.count,
           totalMs: msg.totalMs,
-          wallMs: Number(msg.wallMs) || (performance.now() - tWallStart),
+          wallMs: Math.max(pythonWallMs, clientWallMs),
+          uploadMs,
           deviceName: msg.deviceName,
           execMeta: msg.execMeta || null,
           stats: msg.stats || computeSeriesStats(perArr),
@@ -1061,6 +1066,9 @@ async function runIntegratedPipeline(activeMode, opsSnapshot, isParallel) {
 
   if (!isParallel) {
     // Sequential CPU: 1 single-threaded Web Worker processing 1 image at a time
+    if (!persistentCpuWorker) {
+      persistentCpuWorker = new Worker('/cpu-worker.js');
+    }
     const CHUNK = 16;
     for (let start = 0; start < total; start += CHUNK) {
       if (state.cancelRequested) break;
@@ -1088,6 +1096,7 @@ async function runIntegratedPipeline(activeMode, opsSnapshot, isParallel) {
 
       for (const item of decoded) {
         if (state.cancelRequested) break;
+        const tImg0 = performance.now();
         const res = await runCpuWorkerImage(
           item.buffer,
           item.srcW,
@@ -1096,8 +1105,9 @@ async function runIntegratedPipeline(activeMode, opsSnapshot, isParallel) {
           item.dstH,
           opsSnapshot
         );
-        accumulatedMs += res.elapsedMs;
-        perImageMs.push(+res.elapsedMs.toFixed(3));
+        const dtImg = performance.now() - tImg0;
+        accumulatedMs += dtImg;
+        perImageMs.push(+dtImg.toFixed(3));
         if (item.idx < MAX_CACHED_PREVIEWS || item.idx === previewIdx) {
           cacheResultPreview(item.idx, { rgba: res.rgba, width: res.width, height: res.height });
         }
@@ -1299,7 +1309,10 @@ async function processFolder(runBoth = false) {
       const count = gpuSummary.count;
       const cpuFps = (count * 1000) / Math.max(cpuSummary.totalMs, 0.001);
       const gpuFps = (count * 1000) / Math.max(gpuSummary.totalMs, 0.001);
+      const cpuWallMs = cpuSummary.wallMs || cpuSummary.totalMs;
+      const gpuWallMs = gpuSummary.wallMs || gpuSummary.totalMs;
       const speedup = cpuSummary.totalMs / Math.max(gpuSummary.totalMs, 0.001);
+      const wallSpeedup = cpuWallMs / Math.max(gpuWallMs, 0.001);
       const fasterPct = ((1 - gpuSummary.totalMs / Math.max(cpuSummary.totalMs, 0.001)) * 100).toFixed(1);
       const engineLabel = activeEngine === 'nvidia' ? 'OpenCV CPU vs NVIDIA CUDA' : 'Browser CPU vs Integrated GPU';
 
@@ -1320,14 +1333,14 @@ async function processFolder(runBoth = false) {
       $('resultsModePill').textContent = execTypeLabel;
       $('resultsModePill').className = 'count-pill green';
 
-      $('metricCount').textContent = `${count}`;
-      $('metricRes').textContent = gpuSummary.resLabel;
-      $('metricTime').textContent = formatDuration(gpuSummary.totalMs);
-      $('metricPerImg').textContent = `CPU ${formatDuration(cpuSummary.totalMs)}`;
+      $('metricTime').textContent = formatDuration(gpuWallMs);
+      $('metricWallSub').textContent = `CPU ${formatDuration(cpuWallMs)} · ${count}i`;
+      $('metricCompute').textContent = formatDuration(gpuSummary.totalMs);
+      $('metricComputeSub').textContent = `CPU ${formatDuration(cpuSummary.totalMs)}`;
       $('metricFps').textContent = `${gpuFps.toFixed(1)} FPS`;
       $('metricMode').textContent = `CPU ${cpuFps.toFixed(1)} FPS`;
       $('metricSpeedup').textContent = `${speedup.toFixed(2)}×`;
-      $('metricCompareSub').textContent = `${fasterPct}% faster on GPU`;
+      $('metricCompareSub').textContent = `Wall ${wallSpeedup.toFixed(2)}× · ${fasterPct}% faster`;
 
       const initialIdx = state.inputIndex < count ? state.inputIndex : 0;
       await showResultPreview(initialIdx);
@@ -1356,11 +1369,11 @@ async function processFolder(runBoth = false) {
           resolution: gpuSummary.resLabel,
           operations: getOpsLabels(opsSnapshot),
           totalMs: gpuSummary.totalMs,
-          wallMs: gpuSummary.wallMs || null,
+          wallMs: gpuWallMs,
           cpuTotalMs: cpuSummary.totalMs,
           gpuTotalMs: gpuSummary.totalMs,
-          cpuWallMs: cpuSummary.wallMs || null,
-          gpuWallMs: gpuSummary.wallMs || null,
+          cpuWallMs,
+          gpuWallMs,
           speedup,
           stats: gpuSummary.stats || null,
           cpuStats: cpuSummary.stats || null,
@@ -1400,8 +1413,9 @@ async function processFolder(runBoth = false) {
       resLabel: summary.resLabel,
     };
 
-    const avgMs = summary.totalMs / summary.count;
+    const wallMs = summary.wallMs || summary.totalMs;
     const fps = (summary.count * 1000) / Math.max(summary.totalMs, 0.001);
+    const wallFps = (summary.count * 1000) / Math.max(wallMs, 0.001);
     const engineLabel = activeMode === 'gpu'
       ? (activeEngine === 'nvidia' ? 'NVIDIA CUDA' : 'Integrated GPU')
       : (activeEngine === 'nvidia' ? 'Server OpenCV CPU' : 'Browser CPU');
@@ -1409,14 +1423,12 @@ async function processFolder(runBoth = false) {
     $('resultsModePill').textContent = `${engineLabel} · ${execTypeLabel}`;
     $('resultsModePill').className = 'count-pill green';
 
-    $('metricCount').textContent = `${summary.count}`;
-    $('metricRes').textContent = summary.resLabel;
-    $('metricTime').textContent = formatDuration(summary.totalMs);
-    $('metricPerImg').textContent = summary.wallMs
-      ? `${avgMs.toFixed(2)} ms/img · Wall ${formatDuration(summary.wallMs)}`
-      : `${avgMs.toFixed(2)} ms / img`;
+    $('metricTime').textContent = formatDuration(wallMs);
+    $('metricWallSub').textContent = `${summary.count} imgs · ${summary.resLabel}`;
+    $('metricCompute').textContent = formatDuration(summary.totalMs);
+    $('metricComputeSub').textContent = 'Pure kernel / filter';
     $('metricFps').textContent = `${fps.toFixed(1)} FPS`;
-    $('metricMode').textContent = `${engineLabel} · ${execTypeLabel}`;
+    $('metricMode').textContent = `Wall ${wallFps.toFixed(1)} FPS`;
     $('metricSpeedup').textContent = '—';
     $('metricCompareSub').textContent = 'Single mode run';
 
@@ -1664,6 +1676,10 @@ function normalizeRunRecord(raw) {
   const gpuTotalMs = isCompare ? Number(raw.gpuTotalMs ?? raw.gpuMs ?? 0) : (mode === 'GPU' ? Number(raw.totalMs ?? raw.gpuMs ?? 0) : null);
   const totalMs = Number(raw.totalMs ?? gpuTotalMs ?? cpuTotalMs ?? 0);
 
+  const cpuWallMs = isCompare ? Number(raw.cpuWallMs ?? cpuTotalMs ?? 0) : (mode === 'CPU' ? Number(raw.wallMs ?? totalMs) : null);
+  const gpuWallMs = isCompare ? Number(raw.gpuWallMs ?? gpuTotalMs ?? 0) : (mode === 'GPU' ? Number(raw.wallMs ?? totalMs) : null);
+  const wallMs = Number(raw.wallMs ?? gpuWallMs ?? cpuWallMs ?? totalMs);
+
   const cpuMsPerImg = cpuTotalMs !== null ? Number(raw.cpuMsPerImg ?? (cpuTotalMs / imageCount)) : null;
   const gpuMsPerImg = gpuTotalMs !== null ? Number(raw.gpuMsPerImg ?? (gpuTotalMs / imageCount)) : null;
   const msPerImg = Number(raw.msPerImg ?? (totalMs / imageCount));
@@ -1672,6 +1688,7 @@ function normalizeRunRecord(raw) {
   const gpuFps = gpuTotalMs !== null ? Number(raw.gpuFps ?? ((imageCount * 1000) / Math.max(0.001, gpuTotalMs))) : null;
   const fps = Number(raw.fps ?? ((imageCount * 1000) / Math.max(0.001, totalMs)));
   const speedup = isCompare && cpuTotalMs && gpuTotalMs ? Number(raw.speedup ?? (cpuTotalMs / gpuTotalMs)) : null;
+  const wallSpeedup = isCompare && cpuWallMs && gpuWallMs ? Number(raw.wallSpeedup ?? (cpuWallMs / gpuWallMs)) : null;
 
   return {
     raw,
@@ -1683,15 +1700,19 @@ function normalizeRunRecord(raw) {
     execType,
     engine,
     totalMs,
+    wallMs,
     msPerImg,
     fps,
     cpuTotalMs,
     gpuTotalMs,
+    cpuWallMs,
+    gpuWallMs,
     cpuMsPerImg,
     gpuMsPerImg,
     cpuFps,
     gpuFps,
     speedup,
+    wallSpeedup,
     perImageMs: Array.isArray(raw.perImageMs) && raw.perImageMs.length ? raw.perImageMs : null,
     cpuPerImageMs: Array.isArray(raw.cpuPerImageMs) && raw.cpuPerImageMs.length ? raw.cpuPerImageMs : null,
     gpuPerImageMs: Array.isArray(raw.gpuPerImageMs) && raw.gpuPerImageMs.length ? raw.gpuPerImageMs : null,
@@ -2039,8 +2060,8 @@ function drawComparisonChart(run) {
       const startX = panel.x0 + (panelW - (barW * 2 + spacing)) / 2;
 
       const pair = [
-        { label: 'CPU', val: panel.cpuVal, color: theme.cpu, x: startX, totalMs: run.cpuTotalMs },
-        { label: 'GPU', val: panel.gpuVal, color: theme.gpu, x: startX + barW + spacing, totalMs: run.gpuTotalMs },
+        { label: 'CPU', val: panel.cpuVal, color: theme.cpu, x: startX, totalMs: run.cpuTotalMs, wallMs: run.cpuWallMs },
+        { label: 'GPU', val: panel.gpuVal, color: theme.gpu, x: startX + barW + spacing, totalMs: run.gpuTotalMs, wallMs: run.gpuWallMs },
       ];
 
       pair.forEach((b) => {
@@ -2076,7 +2097,8 @@ function drawComparisonChart(run) {
           rows: [
             ['Latency/img', `${(b.label === 'CPU' ? run.cpuMsPerImg : run.gpuMsPerImg).toFixed(2)} ms`],
             ['Throughput', `${(b.label === 'CPU' ? run.cpuFps : run.gpuFps).toFixed(1)} FPS`],
-            ['Total Time', formatDuration(b.totalMs)],
+            ['Compute', formatDuration(b.totalMs)],
+            ['Wall Time', formatDuration(b.wallMs)],
           ],
         });
       });
@@ -2217,7 +2239,8 @@ function drawComparisonChart(run) {
         rows: [
           ['Latency/img', `${r.msPerImg.toFixed(2)} ms`],
           ['Throughput', `${r.fps.toFixed(1)} FPS`],
-          ['Total Time', formatDuration(r.totalMs)],
+          ['Compute', formatDuration(r.totalMs)],
+          ['Wall Time', formatDuration(r.wallMs)],
         ],
       });
     }
@@ -2383,8 +2406,8 @@ function renderHistoryPage(autoSelectLatest = false) {
       const badgeClass = r.isCompare ? 'green' : r.mode === 'GPU' ? 'orange' : 'blue';
       const badgeText = r.isCompare ? 'BOTH' : r.mode;
       const kpiText = r.isCompare
-        ? `${r.speedup ? `${r.speedup.toFixed(2)}×` : '—'} · ${r.gpuMsPerImg.toFixed(2)} ms GPU`
-        : `${r.msPerImg.toFixed(2)} ms/img · ${r.fps.toFixed(1)} FPS`;
+        ? `${r.speedup ? `${r.speedup.toFixed(2)}×` : '—'} · Wall ${formatDuration(r.gpuWallMs)}`
+        : `Wall ${formatDuration(r.wallMs)} · ${r.msPerImg.toFixed(2)} ms/img`;
       const resText = raw.resolution || 'Original';
 
       return `
@@ -2443,7 +2466,10 @@ function renderSelectedHistoryDetails() {
 
   if (run.isCompare) {
     const speedupVal = run.speedup || (run.cpuTotalMs / Math.max(0.001, run.gpuTotalMs));
+    const wallSpeedupVal = run.wallSpeedup || (run.cpuWallMs / Math.max(0.001, run.gpuWallMs));
+    const gpuOverheadMs = Math.max(0, run.gpuWallMs - run.gpuTotalMs);
     const fasterPct = run.cpuTotalMs > 0 ? ((1 - run.gpuTotalMs / run.cpuTotalMs) * 100).toFixed(1) : '0.0';
+    const effSub = raw.cudaSmEfficiency ? `SM ${(raw.cudaSmEfficiency * 100).toFixed(1)}%` : `${fasterPct}% faster`;
     metricsEl.innerHTML = `
       <div class="hm-item">
         <div class="hm-k">Workload</div>
@@ -2451,24 +2477,29 @@ function renderSelectedHistoryDetails() {
         <div class="hm-sub">${escapeHtml(resolution)}</div>
       </div>
       <div class="hm-item">
-        <div class="hm-k">CPU Execution</div>
-        <div class="hm-v">${formatDuration(run.cpuTotalMs)}</div>
-        <div class="hm-sub">${run.cpuMsPerImg.toFixed(2)} ms/img · ${run.cpuFps.toFixed(1)} FPS</div>
+        <div class="hm-k">Wall Time</div>
+        <div class="hm-v">${formatDuration(run.gpuWallMs)}</div>
+        <div class="hm-sub">CPU ${formatDuration(run.cpuWallMs)}</div>
       </div>
       <div class="hm-item">
-        <div class="hm-k">GPU Execution</div>
+        <div class="hm-k">Compute</div>
         <div class="hm-v">${formatDuration(run.gpuTotalMs)}</div>
-        <div class="hm-sub">${run.gpuMsPerImg.toFixed(2)} ms/img · ${run.gpuFps.toFixed(1)} FPS</div>
+        <div class="hm-sub">CPU ${formatDuration(run.cpuTotalMs)}</div>
       </div>
       <div class="hm-item">
-        <div class="hm-k">Throughput Gain</div>
+        <div class="hm-k">Latency &amp; I/O</div>
+        <div class="hm-v">${run.gpuMsPerImg.toFixed(2)} ms/i</div>
+        <div class="hm-sub">CPU ${run.cpuMsPerImg.toFixed(2)} ms · I/O ${formatDuration(gpuOverheadMs)}</div>
+      </div>
+      <div class="hm-item">
+        <div class="hm-k">Throughput</div>
         <div class="hm-v">${run.gpuFps.toFixed(1)} FPS</div>
-        <div class="hm-sub">vs ${run.cpuFps.toFixed(1)} FPS on CPU</div>
+        <div class="hm-sub">CPU ${run.cpuFps.toFixed(1)} FPS</div>
       </div>
       <div class="hm-item">
         <div class="hm-k">Speedup</div>
         <div class="hm-v" style="color:var(--accent-orange);">${speedupVal.toFixed(2)}×</div>
-        <div class="hm-sub">${fasterPct}% faster on GPU</div>
+        <div class="hm-sub">Wall ${wallSpeedupVal.toFixed(2)}× · ${effSub}</div>
       </div>
     `;
     devicesEl.innerHTML = `
@@ -2476,6 +2507,14 @@ function renderSelectedHistoryDetails() {
       <span><strong>GPU Device:</strong> ${escapeHtml(raw.gpuDeviceName || raw.deviceName || run.engine)}</span>
     `;
   } else {
+    const overheadMs = Math.max(0, run.wallMs - run.totalMs);
+    const wallFps = (run.imageCount * 1000) / Math.max(0.001, run.wallMs);
+    const latSub = raw.stats && Number.isFinite(raw.stats.p95Ms)
+      ? `I/O ${formatDuration(overheadMs)} · p95 ${raw.stats.p95Ms.toFixed(1)} ms`
+      : `I/O ${formatDuration(overheadMs)} · Wall ${(run.wallMs / run.imageCount).toFixed(1)} ms/i`;
+    const singleSpeedSub = raw.stats && Number.isFinite(raw.stats.medianMs)
+      ? `Median ${raw.stats.medianMs.toFixed(2)} ms`
+      : 'Single mode run';
     metricsEl.innerHTML = `
       <div class="hm-item">
         <div class="hm-k">Workload</div>
@@ -2483,24 +2522,29 @@ function renderSelectedHistoryDetails() {
         <div class="hm-sub">${escapeHtml(resolution)}</div>
       </div>
       <div class="hm-item">
-        <div class="hm-k">Total Time</div>
-        <div class="hm-v">${formatDuration(run.totalMs)}</div>
+        <div class="hm-k">Wall Time</div>
+        <div class="hm-v">${formatDuration(run.wallMs)}</div>
         <div class="hm-sub">${escapeHtml(run.mode)} ${escapeHtml(run.execType)}</div>
       </div>
       <div class="hm-item">
-        <div class="hm-k">Latency / Image</div>
-        <div class="hm-v">${run.msPerImg.toFixed(2)} ms</div>
-        <div class="hm-sub">Average per frame</div>
+        <div class="hm-k">Compute</div>
+        <div class="hm-v">${formatDuration(run.totalMs)}</div>
+        <div class="hm-sub">Pure filter / kernel</div>
+      </div>
+      <div class="hm-item">
+        <div class="hm-k">Latency &amp; I/O</div>
+        <div class="hm-v">${run.msPerImg.toFixed(2)} ms/i</div>
+        <div class="hm-sub">${latSub}</div>
       </div>
       <div class="hm-item">
         <div class="hm-k">Throughput</div>
         <div class="hm-v">${run.fps.toFixed(1)} FPS</div>
-        <div class="hm-sub">Frames per second</div>
+        <div class="hm-sub">Wall ${wallFps.toFixed(1)} FPS</div>
       </div>
       <div class="hm-item">
         <div class="hm-k">Speedup</div>
         <div class="hm-v">—</div>
-        <div class="hm-sub">Single mode run</div>
+        <div class="hm-sub">${singleSpeedSub}</div>
       </div>
     `;
     devicesEl.innerHTML = `

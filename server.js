@@ -339,6 +339,7 @@ const server = http.createServer(async (req, res) => {
       const gpuWallMs = isCompare && Number.isFinite(gpuWallNum) && gpuWallNum > 0 ? +gpuWallNum.toFixed(2) : null;
 
       const speedupVal = isCompare && cpuTotalMs && gpuTotalMs ? +(cpuTotalMs / gpuTotalMs).toFixed(2) : null;
+      const wallSpeedupVal = isCompare && cpuWallMs && gpuWallMs ? +(cpuWallMs / gpuWallMs).toFixed(2) : null;
       const cpuExecMeta = isCompare ? sanitizeMeta(entry.cpuExecMeta) : null;
       const gpuExecMeta = isCompare ? sanitizeMeta(entry.gpuExecMeta) : null;
       const singleExecMeta = !isCompare ? sanitizeMeta(entry.execMeta) : null;
@@ -359,7 +360,7 @@ const server = http.createServer(async (req, res) => {
       const record = {
         id: Date.now(),
         timestamp: new Date().toISOString(),
-        folderName: String(entry.folderName || 'Selected Folder').slice(0, 80),
+        folderName: String(entry.folderName || 'Selected Files').slice(0, 80),
         imageCount: count,
         mode,
         executionType: entry.executionType ? String(entry.executionType).slice(0, 48) : 'Parallel',
@@ -385,6 +386,7 @@ const server = http.createServer(async (req, res) => {
         cpuFps: cpuTotalMs !== null ? +((count * 1000) / cpuTotalMs).toFixed(1) : null,
         gpuFps: gpuTotalMs !== null ? +((count * 1000) / gpuTotalMs).toFixed(1) : null,
         speedup: speedupVal,
+        wallSpeedup: wallSpeedupVal,
         cudaSmEfficiency,
         stats: !isCompare ? sanitizeStats(entry.stats) : null,
         cpuStats: isCompare ? sanitizeStats(entry.cpuStats) : null,
