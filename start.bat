@@ -1,0 +1,180 @@
+@echo off
+setlocal enableextensions
+title Parasight - Parallel GPU Image Processing (CS-424)
+
+set "REPO_URL=https://github.com/MohsinRazza/Parasight.git"
+set "REPO_DIR=Parasight"
+set "PORT=3000"
+set "SCRIPT_DIR=%~dp0"
+if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
+
+echo ========================================================
+echo   Parasight Launcher (Parallel GPU Image Processing)
+echo ========================================================
+echo.
+
+:: ---------------------------------------------------------
+:: 1. Locate existing repo OR clone on first standalone run
+:: ---------------------------------------------------------
+if exist "%SCRIPT_DIR%\server.js" (
+    set "APP_DIR=%SCRIPT_DIR%"
+    goto :CHECK_NODE
+)
+
+if exist "%SCRIPT_DIR%\%REPO_DIR%\server.js" (
+    set "APP_DIR=%SCRIPT_DIR%\%REPO_DIR%"
+    goto :CHECK_NODE
+)
+
+echo [1/3] Project repository not found locally.
+where git >nul 2>nul
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Git is not installed or not in PATH.
+    echo Please install Git for Windows from: https://git-scm.com/download/win
+    echo Then run start.bat again.
+    echo.
+    pause
+    exit /b 1
+)
+
+echo [1/3] Cloning %REPO_URL% ...
+git clone "%REPO_URL%" "%SCRIPT_DIR%\%REPO_DIR%"
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Failed to clone the repository from GitHub.
+    echo Check your internet connection and verify access to:
+    echo   %REPO_URL%
+    echo.
+    pause
+    exit /b 1
+)
+set "APP_DIR=%SCRIPT_DIR%\%REPO_DIR%"
+
+:CHECK_NODE
+cd /d "%APP_DIR%"
+if errorlevel 1 (
+    echo [ERROR] Could not enter directory: "%APP_DIR%"
+    pause
+    exit /b 1
+)
+
+where node >nul 2>nul
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Node.js is not installed or not in PATH.
+    echo Please install Node.js LTS from: https://nodejs.org/
+    echo Restart your terminal/PC after installation, then run start.bat again.
+    echo.
+    pause
+    exit /b 1
+)
+
+:: ---------------------------------------------------------
+:: 2. Skip setup on subsequent launches once already ready
+:: ---------------------------------------------------------
+if exist "%APP_DIR%\.parasight_ready" goto :START_SERVER
+
+echo [2/3] First-time setup detected. Checking dependencies...
+
+where npm >nul 2>nul
+if not errorlevel 1 (
+    call npm install --no-audit --no-fund >nul 2>nul
+    if errorlevel 1 (
+        echo [WARN] npm install returned an error. Continuing with built-in Node runtime...
+    )
+)
+
+:: Detect a real Python 3 interpreter (avoid Microsoft Store stub)
+set "PY_EXE="
+for /f "delims=" %%P in ('python -c "import sys; print(sys.executable if sys.version_info[0]>=3 else '')" 2^>nul') do set "PY_EXE=%%P"
+if defined PY_EXE goto :SETUP_PYTHON
+
+for /f "delims=" %%P in ('py -3 -c "import sys; print(sys.executable if sys.version_info[0]>=3 else '')" 2^>nul') do set "PY_EXE=%%P"
+if defined PY_EXE goto :SETUP_PYTHON
+
+echo [INFO] Python 3 was not detected on this PC.
+echo        Browser Integrated GPU (WebGL2) and Multi-Core CPU Web Workers work without Python.
+echo        Install Python 3 only if this PC has an NVIDIA CUDA GPU.
+goto :MARK_READY
+
+:SETUP_PYTHON
+echo [2/3] Setting up Python backend environment (.venv)...
+if not exist "%APP_DIR%\.venv\Scripts\python.exe" (
+    "%PY_EXE%" -m venv "%APP_DIR%\.venv"
+    if errorlevel 1 (
+        echo [WARN] Failed to create .venv; falling back to global Python "%PY_EXE%".
+        set "VENV_PY=%PY_EXE%"
+        goto :INSTALL_PY_PKGS
+    )
+)
+set "VENV_PY=%APP_DIR%\.venv\Scripts\python.exe"
+
+:INSTALL_PY_PKGS
+echo [2/3] Installing OpenCV and NumPy...
+"%VENV_PY%" -m pip install --upgrade pip >nul 2>nul
+"%VENV_PY%" -m pip install opencv-python numpy
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Failed to install OpenCV/NumPy via pip.
+    echo Check your internet connection or Python installation and re-run start.bat.
+    echo.
+    pause
+    exit /b 1
+)
+
+:: Install PyTorch CUDA only if an NVIDIA GPU is present on this Windows machine
+nvidia-smi >nul 2>nul
+if errorlevel 1 (
+    echo [INFO] No NVIDIA GPU detected; skipping PyTorch CUDA install.
+    echo        Parasight will run on Local Integrated GPU (WebGL2) and CPU.
+    goto :MARK_READY
+)
+
+echo [2/3] NVIDIA GPU detected! Checking PyTorch CUDA support...
+"%VENV_PY%" -c "import torch; assert torch.cuda.is_available()" >nul 2>nul
+if not errorlevel 1 (
+    echo [OK] PyTorch CUDA is already ready.
+    goto :MARK_READY
+)
+
+echo [2/3] Installing PyTorch with CUDA support (this may take a few minutes)...
+"%VENV_PY%" -m pip install torch --index-url https://download.pytorch.org/whl/cu124
+if errorlevel 1 (
+    echo.
+    echo [WARN] Could not install CUDA PyTorch automatically.
+    echo        Integrated GPU (WebGL2) and OpenCV CPU will still work.
+    echo        You can retry later with:
+    echo        "%VENV_PY%" -m pip install torch --index-url https://download.pytorch.org/whl/cu124
+)
+
+:MARK_READY
+echo setup_complete> "%APP_DIR%\.parasight_ready"
+echo [OK] Setup complete!
+
+:: ---------------------------------------------------------
+:: 3. Start Server (fast path on subsequent runs)
+:: ---------------------------------------------------------
+:START_SERVER
+echo.
+netstat -ano | findstr ":%PORT% " | findstr "LISTENING" >nul 2>nul
+if not errorlevel 1 (
+    echo [INFO] Parasight is already running on http://localhost:%PORT%
+    start "" http://localhost:%PORT%
+    exit /b 0
+)
+
+echo [3/3] Starting Parasight server at http://localhost:%PORT% ...
+echo       Keep this window open while using the app. Press Ctrl+C to stop.
+echo.
+start "" /b cmd /c "timeout /t 2 /nobreak >nul && start http://localhost:%PORT%"
+node server.js
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Parasight server stopped unexpectedly. See error details above.
+    echo.
+    pause
+    exit /b 1
+)
+
+endlocal

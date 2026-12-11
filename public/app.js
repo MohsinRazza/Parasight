@@ -749,12 +749,14 @@ function updateHeaderTogglesUI() {
     btn.classList.toggle('active', btn.dataset.parallel === state.parallelMode);
   });
 
+  $('parallelToggle').style.display = state.device === 'cpu' ? 'inline-flex' : 'none';
+  $('engineToggle').style.display = state.device === 'gpu' ? 'inline-flex' : 'none';
   $('engineToggle').classList.remove('is-disabled');
   const cudaBtn = $('engineCudaBtn');
   if (cudaBtn) {
     cudaBtn.disabled = !hasCuda;
     cudaBtn.title = hasCuda
-      ? `Server Python (OpenCV CPU + ${state.systemInfo.cudaDeviceName || 'NVIDIA CUDA'})`
+      ? `NVIDIA CUDA GPU (${state.systemInfo.cudaDeviceName || 'Server Python'})`
       : 'NVIDIA CUDA not detected on server';
   }
 }

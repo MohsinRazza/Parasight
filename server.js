@@ -45,6 +45,8 @@ function probeOneBinary(bin) {
 async function detectPythonBinary() {
   const candidates = [
     process.env.PYTHON_BIN,
+    path.join(__dirname, '.venv', 'Scripts', 'python.exe'),
+    path.join(__dirname, '.venv', 'bin', 'python'),
     path.join(os.homedir(), 'anaconda3', 'envs', 'utility', 'bin', 'python'),
     path.join(os.homedir(), 'miniconda3', 'envs', 'utility', 'bin', 'python'),
     'python3',
