@@ -311,7 +311,7 @@ const server = http.createServer(async (req, res) => {
         folderName: String(entry.folderName || 'Selected Folder').slice(0, 80),
         imageCount: count,
         mode,
-        executionType: entry.executionType ? String(entry.executionType).slice(0, 20) : 'Parallel',
+        executionType: entry.executionType ? String(entry.executionType).slice(0, 48) : 'Parallel',
         engine: String(entry.engine || 'Integrated GPU').slice(0, 60),
         deviceName: String(entry.deviceName || '').slice(0, 280),
         cpuDeviceName: entry.cpuDeviceName ? String(entry.cpuDeviceName).slice(0, 140) : null,

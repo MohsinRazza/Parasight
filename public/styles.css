@@ -219,9 +219,14 @@ select {
   white-space: nowrap;
 }
 
-.seg-toggle-btn:hover:not(.active) {
+.seg-toggle-btn:hover:not(.active):not(:disabled) {
   color: var(--text-primary);
   background-color: rgba(128, 128, 128, 0.08);
+}
+
+.seg-toggle-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
 }
 
 .seg-toggle-btn.active {
@@ -230,13 +235,14 @@ select {
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
 }
 
-.seg-toggle-btn.active[data-device="cpu"] {
+.seg-toggle-btn.active[data-device="cpu"],
+.seg-toggle-btn.active[data-parallel="sequential"],
+.seg-toggle-btn.active[data-parallel="parallel"] {
   color: var(--status-blue);
 }
 
 .seg-toggle-btn.active[data-device="gpu"],
-.seg-toggle-btn.active[data-engine="integrated"],
-.seg-toggle-btn.active[data-parallel="parallel"] {
+.seg-toggle-btn.active[data-engine="integrated"] {
   color: var(--accent-orange);
 }
 

@@ -731,6 +731,11 @@ function resetResultsUI() {
 }
 
 function updateHeaderTogglesUI() {
+  const hasCuda = Boolean(state.systemInfo.cudaAvailable);
+  if (state.engine === 'nvidia' && !hasCuda) {
+    state.engine = 'integrated';
+  }
+
   document.querySelectorAll('#deviceToggle .seg-toggle-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.device === state.device);
   });
@@ -740,8 +745,15 @@ function updateHeaderTogglesUI() {
   document.querySelectorAll('#parallelToggle .seg-toggle-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.parallel === state.parallelMode);
   });
-  // Integrated/CUDA toggle is only applicable when GPU is selected
-  $('engineToggle').classList.toggle('is-disabled', state.device !== 'gpu');
+
+  $('engineToggle').classList.remove('is-disabled');
+  const cudaBtn = $('engineCudaBtn');
+  if (cudaBtn) {
+    cudaBtn.disabled = !hasCuda;
+    cudaBtn.title = hasCuda
+      ? `Server Python (OpenCV CPU + ${state.systemInfo.cudaDeviceName || 'NVIDIA CUDA'})`
+      : 'NVIDIA CUDA not detected on server';
+  }
 }
 
 function updateOperationUI() {
@@ -899,53 +911,7 @@ async function runIntegratedPipeline(activeMode, opsSnapshot, isParallel) {
   const perImageMs = [];
 
   if (activeMode === 'gpu') {
-    const DECODE_CHUNK = 16;
-
-    if (!isParallel) {
-      // Sequential GPU: 1 image at a time with per-image gl.finish() sync barrier
-      for (let start = 0; start < total; start += DECODE_CHUNK) {
-        if (state.cancelRequested) break;
-        const slice = state.files.slice(start, start + DECODE_CHUNK);
-        const bitmaps = await Promise.all(slice.map((f) => createImageBitmap(f)));
-
-        for (let offset = 0; offset < bitmaps.length; offset++) {
-          if (state.cancelRequested) {
-            bitmaps.slice(offset).forEach((b) => b.close());
-            break;
-          }
-          const idx = start + offset;
-          const bitmap = bitmaps[offset];
-          const { w: dstW, h: dstH } = getTargetDimensions(bitmap.width, bitmap.height);
-          lastDims = { w: dstW, h: dstH };
-          const readOutput = idx === previewIdx;
-
-          const res = gpuProcessor.processBitmap(bitmap, dstW, dstH, opsSnapshot, readOutput);
-          accumulatedMs += res.elapsedMs;
-          perImageMs.push(+res.elapsedMs.toFixed(3));
-          if (readOutput && res.rgba) {
-            cacheResultPreview(idx, { rgba: res.rgba, width: res.width, height: res.height });
-          }
-          bitmap.close();
-          processedCount = idx + 1;
-        }
-
-        const pct = Math.round((processedCount / total) * 100);
-        $('progressFill').style.width = `${pct}%`;
-        $('progressText').textContent = `Processing GPU (Sequential): ${processedCount} / ${total}`;
-        await new Promise((r) => setTimeout(r, 0));
-      }
-
-      return {
-        count: processedCount,
-        totalMs: accumulatedMs,
-        wallMs: performance.now() - tWallStart,
-        lastDims,
-        perImageMs,
-        deviceName: `${gpuProcessor.renderer} (1-by-1 Sequential)`,
-      };
-    }
-
-    // Parallel GPU: Pipelined 4-image batches with single gl.finish() per batch
+    // GPUs always execute data-parallel shaders in batched 4-image pipelines
     const DECODE_CHUNK_PAR = 16;
     const GPU_BATCH = 4;
     for (let start = 0; start < total; start += DECODE_CHUNK_PAR) {
@@ -1005,7 +971,13 @@ async function runIntegratedPipeline(activeMode, opsSnapshot, isParallel) {
     };
   }
 
-  // CPU Mode
+  // CPU Mode (Runs in Client Browser Web Workers)
+  const clientCores = navigator.hardwareConcurrency || state.systemInfo.cpuCores || 4;
+  const isLocalHost = ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
+  const clientCpuLabel = isLocalHost
+    ? (state.systemInfo.cpuModel || `Local CPU (${clientCores} threads)`)
+    : `Client Browser CPU (${clientCores} threads)`;
+
   if (!isParallel) {
     // Sequential CPU: 1 single-threaded Web Worker processing 1 image at a time
     const CHUNK = 16;
@@ -1062,12 +1034,12 @@ async function runIntegratedPipeline(activeMode, opsSnapshot, isParallel) {
       wallMs: performance.now() - tWallStart,
       lastDims,
       perImageMs,
-      deviceName: `${state.systemInfo.cpuModel} (1-Worker Sequential)`,
+      deviceName: `${clientCpuLabel} (1-Worker Sequential)`,
     };
   }
 
-  // Parallel CPU: Multi-Worker Pool across hardware CPU cores
-  const workerCount = Math.max(2, Math.min(state.systemInfo.cpuCores || 4, 8, total));
+  // Parallel CPU: Multi-Worker Pool across client hardware CPU cores
+  const workerCount = Math.max(2, Math.min(clientCores, 8, total));
   const pool = Array.from({ length: workerCount }, () => new Worker('/cpu-worker.js'));
   const chunkSize = workerCount * 2;
 
@@ -1145,7 +1117,7 @@ async function runIntegratedPipeline(activeMode, opsSnapshot, isParallel) {
     wallMs: performance.now() - tWallStart,
     lastDims,
     perImageMs,
-    deviceName: `${state.systemInfo.cpuModel} (${workerCount}-Worker Parallel)`,
+    deviceName: `${clientCpuLabel} (${workerCount}-Worker Parallel)`,
   };
 }
 
@@ -1181,21 +1153,22 @@ async function processFolder(runBoth = false) {
     return;
   }
 
-  const isParallel = state.parallelMode === 'parallel';
-  const execTypeLabel = isParallel ? 'Parallel' : 'Sequential';
+  const cpuIsParallel = state.parallelMode === 'parallel';
+  const cpuExecLabel = cpuIsParallel ? 'Parallel' : 'Sequential';
   const activeMode = state.device;
-
-  // When standalone CPU is clicked, engine toggle is disabled so always run Browser CPU
-  const activeEngine = (!runBoth && activeMode === 'cpu') ? 'integrated' : state.engine;
+  const activeEngine = state.engine;
   const needsGpu = runBoth || activeMode === 'gpu';
+  const execTypeLabel = runBoth
+    ? (cpuIsParallel ? 'CPU Par vs GPU Par' : 'CPU Seq vs GPU Par')
+    : (activeMode === 'gpu' ? 'Parallel' : cpuExecLabel);
 
   if (activeEngine === 'nvidia') {
     if (!state.systemInfo.pythonReady) {
-      alert('Python OpenCV/PyTorch environment was not detected on this server. Switch GPU toggle to Integrated.');
+      alert('Python OpenCV/PyTorch environment was not detected on this server. Switch engine toggle to Integrated.');
       return;
     }
     if (needsGpu && !state.systemInfo.cudaAvailable) {
-      alert('No NVIDIA CUDA GPU detected on this machine. Switch the GPU toggle to "Integrated" to run real shaders on your laptop GPU.');
+      alert('No NVIDIA CUDA GPU detected on this machine. Switch engine toggle to "Integrated" to run real shaders on your laptop GPU.');
       return;
     }
   } else if (needsGpu && !gpuProcessor.supported) {
@@ -1222,19 +1195,19 @@ async function processFolder(runBoth = false) {
   $('outputEmpty').style.display = 'none';
   $('progressFill').style.width = '0%';
   $('resultsModePill').textContent = runBoth
-    ? `Running CPU & GPU (${execTypeLabel})...`
+    ? `Running ${execTypeLabel}...`
     : `Running ${activeMode.toUpperCase()} (${execTypeLabel})...`;
   $('resultsModePill').className = 'count-pill orange';
 
   try {
     if (runBoth) {
-      $('resultsModePill').textContent = `Step 1/2 · CPU (${execTypeLabel})...`;
-      const cpuSummary = await runEngineOnce(activeEngine, 'cpu', opsSnapshot, targetPresetSnapshot, isParallel);
+      $('resultsModePill').textContent = `Step 1/2 · CPU (${cpuExecLabel})...`;
+      const cpuSummary = await runEngineOnce(activeEngine, 'cpu', opsSnapshot, targetPresetSnapshot, cpuIsParallel);
       if (!cpuSummary || state.cancelRequested || cpuSummary.count === 0) return;
 
       state.resultCache.clear();
-      $('resultsModePill').textContent = `Step 2/2 · GPU (${execTypeLabel})...`;
-      const gpuSummary = await runEngineOnce(activeEngine, 'gpu', opsSnapshot, targetPresetSnapshot, isParallel);
+      $('resultsModePill').textContent = 'Step 2/2 · GPU (Parallel)...';
+      const gpuSummary = await runEngineOnce(activeEngine, 'gpu', opsSnapshot, targetPresetSnapshot, true);
       if (!gpuSummary || state.cancelRequested || gpuSummary.count === 0) return;
 
       const count = gpuSummary.count;
@@ -1242,7 +1215,7 @@ async function processFolder(runBoth = false) {
       const gpuFps = (count * 1000) / Math.max(gpuSummary.totalMs, 0.001);
       const speedup = cpuSummary.totalMs / Math.max(gpuSummary.totalMs, 0.001);
       const fasterPct = ((1 - gpuSummary.totalMs / Math.max(cpuSummary.totalMs, 0.001)) * 100).toFixed(1);
-      const engineLabel = activeEngine === 'nvidia' ? 'OpenCV CPU vs NVIDIA CUDA' : 'CPU vs Integrated GPU';
+      const engineLabel = activeEngine === 'nvidia' ? 'OpenCV CPU vs NVIDIA CUDA' : 'Browser CPU vs Integrated GPU';
 
       state.hasResults = true;
       state.resultRunMeta = {
@@ -1258,7 +1231,7 @@ async function processFolder(runBoth = false) {
         resLabel: gpuSummary.resLabel,
       };
 
-      $('resultsModePill').textContent = `CPU vs GPU · ${execTypeLabel}`;
+      $('resultsModePill').textContent = execTypeLabel;
       $('resultsModePill').className = 'count-pill green';
 
       $('metricCount').textContent = `${count}`;
@@ -1305,8 +1278,9 @@ async function processFolder(runBoth = false) {
       return;
     }
 
-    // Single-Mode Run (CPU OR GPU — no speedup calculation)
-    const summary = await runEngineOnce(activeEngine, activeMode, opsSnapshot, targetPresetSnapshot, isParallel);
+    // Single-Mode Run (CPU Sequential/Parallel OR GPU Parallel — no speedup calculation)
+    const runParallel = activeMode === 'gpu' ? true : cpuIsParallel;
+    const summary = await runEngineOnce(activeEngine, activeMode, opsSnapshot, targetPresetSnapshot, runParallel);
     if (!summary || summary.count === 0) return;
 
     state.hasResults = true;
@@ -1327,7 +1301,7 @@ async function processFolder(runBoth = false) {
     const fps = (summary.count * 1000) / Math.max(summary.totalMs, 0.001);
     const engineLabel = activeMode === 'gpu'
       ? (activeEngine === 'nvidia' ? 'NVIDIA CUDA' : 'Integrated GPU')
-      : (isParallel ? 'CPU Parallel' : 'CPU Sequential');
+      : (activeEngine === 'nvidia' ? 'Server OpenCV CPU' : 'Browser CPU');
 
     $('resultsModePill').textContent = `${engineLabel} · ${execTypeLabel}`;
     $('resultsModePill').className = 'count-pill green';
@@ -2209,7 +2183,7 @@ function drawComparisonChart(run) {
     }
 
     const modeTag = r.isCompare ? 'BOTH' : r.mode;
-    const execShort = r.execType.startsWith('Seq') ? 'Seq' : 'Par';
+    const execShort = /seq/i.test(r.execType) ? 'Seq' : 'Par';
     ctx.fillStyle = isSelected ? theme.textPrimary : theme.textMuted;
     ctx.font = `${isSelected ? '700' : '600'} 10.5px "Plus Jakarta Sans", sans-serif`;
     ctx.textBaseline = 'top';
@@ -2593,10 +2567,10 @@ async function init() {
     });
   });
 
-  // Header Toggle 2: Integrated / CUDA (only active when GPU is selected)
+  // Header Toggle 2: Integrated (Local Browser) / CUDA (Server Python)
   document.querySelectorAll('#engineToggle .seg-toggle-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      if (state.isProcessing || state.device !== 'gpu') return;
+      if (state.isProcessing || btn.disabled) return;
       state.engine = btn.dataset.engine;
       updateHeaderTogglesUI();
     });

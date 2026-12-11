@@ -29,26 +29,26 @@
         <div class="header-toggles-group">
           <!-- Toggle 1: CPU / GPU -->
           <div id="deviceToggle" class="header-seg-toggle" role="group" aria-label="Execution Processor">
-            <button type="button" class="seg-toggle-btn" data-device="cpu">CPU</button>
-            <button type="button" class="seg-toggle-btn active" data-device="gpu">GPU</button>
+            <button type="button" class="seg-toggle-btn" data-device="cpu" title="Process using CPU">CPU</button>
+            <button type="button" class="seg-toggle-btn active" data-device="gpu" title="Process using GPU (Always Parallel)">GPU</button>
           </div>
 
-          <!-- Toggle 2: Integrated / CUDA (Only active when GPU is selected) -->
-          <div id="engineToggle" class="header-seg-toggle" role="group" aria-label="GPU Architecture">
-            <button type="button" class="seg-toggle-btn active" data-engine="integrated" title="WebGL2 Shaders on Integrated GPU">
+          <!-- Toggle 2: Integrated (Local Browser) / CUDA (Server Python) -->
+          <div id="engineToggle" class="header-seg-toggle" role="group" aria-label="Execution Environment">
+            <button type="button" class="seg-toggle-btn active" data-engine="integrated" title="Local Browser (Web Workers CPU + WebGL2 Integrated GPU)">
               <span class="engine-dot"></span>
               <span>Integrated</span>
             </button>
-            <button type="button" class="seg-toggle-btn" data-engine="nvidia" title="PyTorch NVIDIA CUDA">
+            <button type="button" id="engineCudaBtn" class="seg-toggle-btn" data-engine="nvidia" title="Server Python (OpenCV CPU + NVIDIA CUDA GPU)">
               <span class="engine-dot"></span>
               <span>CUDA</span>
             </button>
           </div>
 
-          <!-- Toggle 3: Sequential / Parallel -->
-          <div id="parallelToggle" class="header-seg-toggle" role="group" aria-label="Execution Concurrency">
-            <button type="button" class="seg-toggle-btn" data-parallel="sequential">Sequential</button>
-            <button type="button" class="seg-toggle-btn active" data-parallel="parallel">Parallel</button>
+          <!-- Toggle 3: CPU Concurrency (GPU Always Parallel) -->
+          <div id="parallelToggle" class="header-seg-toggle" role="group" aria-label="CPU Execution Mode">
+            <button type="button" class="seg-toggle-btn" data-parallel="sequential" title="Run CPU sequentially on 1 thread/worker (GPU always runs Parallel)">CPU Seq</button>
+            <button type="button" class="seg-toggle-btn active" data-parallel="parallel" title="Run CPU in parallel across multi-core workers/threads (GPU always runs Parallel)">CPU Par</button>
           </div>
         </div>
       </div>
