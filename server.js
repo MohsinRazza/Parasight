@@ -346,12 +346,86 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Python Session Endpoints (NVIDIA CUDA / OpenCV C++ Backend)
+  const getExistingIndices = (inputDir) => {
+    if (!fs.existsSync(inputDir)) return [];
+    return fs
+      .readdirSync(inputDir)
+      .map((name) => {
+        const m = name.match(/^(\d{6})\./);
+        return m ? Number(m[1]) : -1;
+      })
+      .filter((idx) => idx >= 0)
+      .sort((a, b) => a - b);
+  };
+
   if (req.method === 'POST' && url.pathname === '/api/python/session') {
+    let body = {};
+    try {
+      const raw = await readRequestBody(req, 64 * 1024);
+      if (raw.trim()) body = JSON.parse(raw);
+    } catch {
+      body = {};
+    }
+
+    const folderKey = body.folderKey ? String(body.folderKey).slice(0, 200) : '';
+    const total = Number(body.total) || 0;
+
+    if (folderKey && fs.existsSync(SESSIONS_ROOT)) {
+      const dirs = fs.readdirSync(SESSIONS_ROOT);
+      for (const dirName of dirs) {
+        const metaPath = path.join(SESSIONS_ROOT, dirName, 'meta.json');
+        if (!fs.existsSync(metaPath)) continue;
+        try {
+          const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+          if (meta.folderKey === folderKey && (!total || meta.total === total)) {
+            const paths = getSessionPaths(dirName);
+            if (paths && fs.existsSync(paths.input)) {
+              const existingIndices = getExistingIndices(paths.input);
+              return sendJson(res, 200, {
+                sessionId: dirName,
+                existingIndices,
+                reused: true,
+              });
+            }
+          }
+        } catch {
+          // Ignore corrupted meta
+        }
+      }
+    }
+
     const id = `ps_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const paths = getSessionPaths(id);
     fs.mkdirSync(paths.input, { recursive: true });
     fs.mkdirSync(paths.output, { recursive: true });
-    return sendJson(res, 201, { sessionId: id });
+    if (folderKey) {
+      fs.writeFileSync(
+        path.join(paths.base, 'meta.json'),
+        JSON.stringify({ folderKey, total, createdAt: Date.now() })
+      );
+    }
+    return sendJson(res, 201, { sessionId: id, existingIndices: [], reused: false });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/python/session-status') {
+    const paths = getSessionPaths(url.searchParams.get('sessionId'));
+    if (!paths || !fs.existsSync(paths.input)) {
+      return sendJson(res, 200, { exists: false, uploadedCount: 0, existingIndices: [] });
+    }
+    const existingIndices = getExistingIndices(paths.input);
+    return sendJson(res, 200, {
+      exists: true,
+      uploadedCount: existingIndices.length,
+      existingIndices,
+    });
+  }
+
+  if (req.method === 'DELETE' && url.pathname === '/api/python/session') {
+    const paths = getSessionPaths(url.searchParams.get('sessionId'));
+    if (paths && fs.existsSync(paths.base)) {
+      fs.rmSync(paths.base, { recursive: true, force: true });
+    }
+    return sendJson(res, 200, { deleted: true });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/python/upload-batch') {

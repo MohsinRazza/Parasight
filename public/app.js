@@ -453,6 +453,7 @@ const state = {
 
   files: [],
   folderName: '',
+  folderKey: '',
   inputIndex: 0,
   inputObjectUrl: null,
   pythonSessionId: null, // cached uploaded session for current folder
@@ -604,10 +605,12 @@ function showInputPreview(index) {
     navBar.style.display = 'none';
     $('folderCountPill').textContent = '0 images';
     $('folderCountPill').classList.remove('orange');
+    $('clearFolderBtn').style.display = 'none';
     $('processBtn').disabled = true;
     $('processBothBtn').disabled = true;
     return;
   }
+  $('clearFolderBtn').style.display = 'inline-flex';
 
   state.inputIndex = Math.max(0, Math.min(index, total - 1));
   const file = state.files[state.inputIndex];
@@ -783,24 +786,77 @@ async function fileToDataUrl(file) {
 }
 
 async function ensurePythonSessionUploaded() {
-  if (state.pythonSessionId) return state.pythonSessionId;
-
-  const sessRes = await fetch('/api/python/session', { method: 'POST' });
-  if (!sessRes.ok) throw new Error('Failed to create Python session');
-  const { sessionId } = await sessRes.json();
-
   const total = state.files.length;
-  const CHUNK_SIZE = 10;
+  let sessionId = state.pythonSessionId;
+  let existingSet = new Set();
 
-  for (let start = 0; start < total; start += CHUNK_SIZE) {
+  if (sessionId) {
+    try {
+      const statusRes = await fetch(`/api/python/session-status?sessionId=${encodeURIComponent(sessionId)}`);
+      if (statusRes.ok) {
+        const status = await statusRes.json();
+        if (status.exists) {
+          existingSet = new Set(status.existingIndices || []);
+          if (existingSet.size >= total) return sessionId;
+        } else {
+          sessionId = null;
+          state.pythonSessionId = null;
+        }
+      }
+    } catch {
+      sessionId = null;
+      state.pythonSessionId = null;
+    }
+  }
+
+  if (!sessionId) {
+    const sessRes = await fetch('/api/python/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folderKey: state.folderKey, total }),
+    });
+    if (!sessRes.ok) throw new Error('Failed to create Python session');
+    const sessData = await sessRes.json();
+    sessionId = sessData.sessionId;
+    state.pythonSessionId = sessionId;
+    existingSet = new Set(sessData.existingIndices || []);
+    if (existingSet.size >= total) {
+      return sessionId;
+    }
+  }
+
+  const missingIndices = [];
+  for (let i = 0; i < total; i++) {
+    if (!existingSet.has(i)) missingIndices.push(i);
+  }
+
+  const MAX_ITEMS = 40;
+  const MAX_BYTES = 6 * 1024 * 1024;
+  let cursor = 0;
+
+  while (cursor < missingIndices.length) {
     if (state.cancelRequested) throw new Error('Cancelled');
-    const slice = state.files.slice(start, start + CHUNK_SIZE);
+    const batchIndices = [];
+    let batchBytes = 0;
+
+    while (cursor < missingIndices.length && batchIndices.length < MAX_ITEMS) {
+      const idx = missingIndices[cursor];
+      const fSize = state.files[idx]?.size || 0;
+      if (batchIndices.length > 0 && batchBytes + fSize > MAX_BYTES) break;
+      batchIndices.push(idx);
+      batchBytes += fSize;
+      cursor++;
+    }
+
     const payloadFiles = await Promise.all(
-      slice.map(async (f, offset) => ({
-        index: start + offset,
-        name: f.name,
-        dataUrl: await fileToDataUrl(f),
-      }))
+      batchIndices.map(async (idx) => {
+        const f = state.files[idx];
+        return {
+          index: idx,
+          name: f.name,
+          dataUrl: await fileToDataUrl(f),
+        };
+      })
     );
 
     const upRes = await fetch('/api/python/upload-batch', {
@@ -810,13 +866,12 @@ async function ensurePythonSessionUploaded() {
     });
     if (!upRes.ok) throw new Error('Failed uploading images to Python backend');
 
-    const uploadedCount = Math.min(total, start + slice.length);
+    const uploadedCount = existingSet.size + cursor;
     const pct = Math.round((uploadedCount / total) * 100);
     $('progressFill').style.width = `${pct}%`;
     $('progressText').textContent = `Sending to Python backend: ${uploadedCount} / ${total}`;
   }
 
-  state.pythonSessionId = sessionId;
   return sessionId;
 }
 
@@ -1191,6 +1246,7 @@ async function processFolder(runBoth = false) {
   activeBtnText.textContent = 'Cancel';
   otherBtn.disabled = true;
   $('uploadFolderBtn').disabled = true;
+  $('clearFolderBtn').disabled = true;
   $('progressOverlay').style.display = 'flex';
   $('outputEmpty').style.display = 'none';
   $('progressFill').style.width = '0%';
@@ -1357,6 +1413,7 @@ async function processFolder(runBoth = false) {
     $('processBtn').disabled = state.files.length === 0;
     $('processBothBtn').disabled = state.files.length === 0;
     $('uploadFolderBtn').disabled = false;
+    $('clearFolderBtn').disabled = false;
   }
 }
 
@@ -2469,6 +2526,36 @@ function renderHistoryPage() {
     .join('');
 }
 
+function getFolderSignature(images, folderName) {
+  const n = images.length;
+  const totalBytes = images.reduce((s, f) => s + (f.size || 0), 0);
+  const picks = [images[0], images[Math.floor(n / 2)], images[n - 1]]
+    .filter(Boolean)
+    .map((f) => `${f.name}:${f.size}:${f.lastModified}`)
+    .join('|');
+  return `${folderName}#${n}#${totalBytes}#${picks}`.slice(0, 190);
+}
+
+function clearLoadedFolder() {
+  if (state.isProcessing) return;
+  const oldSess = state.pythonSessionId;
+  if (oldSess) {
+    fetch(`/api/python/session?sessionId=${encodeURIComponent(oldSess)}`, { method: 'DELETE' }).catch(() => {});
+  }
+  if (state.inputObjectUrl) {
+    URL.revokeObjectURL(state.inputObjectUrl);
+    state.inputObjectUrl = null;
+  }
+  state.files = [];
+  state.folderName = '';
+  state.folderKey = '';
+  state.inputIndex = 0;
+  state.pythonSessionId = null;
+
+  resetResultsUI();
+  showInputPreview(0);
+}
+
 function loadImageFiles(fileList) {
   const validExt = /\.(jpe?g|png|webp|bmp|gif)$/i;
   const images = Array.from(fileList)
@@ -2481,10 +2568,20 @@ function loadImageFiles(fileList) {
   }
 
   const rel = images[0].webkitRelativePath || '';
-  state.folderName = rel.includes('/') ? rel.split('/')[0] : 'Selected Files';
+  const folderName = rel.includes('/') ? rel.split('/')[0] : 'Selected Files';
+  const nextKey = getFolderSignature(images, folderName);
+
+  if (nextKey !== state.folderKey) {
+    if (state.pythonSessionId) {
+      fetch(`/api/python/session?sessionId=${encodeURIComponent(state.pythonSessionId)}`, { method: 'DELETE' }).catch(() => {});
+    }
+    state.pythonSessionId = null;
+  }
+
+  state.folderName = folderName;
+  state.folderKey = nextKey;
   state.files = images;
   state.inputIndex = 0;
-  state.pythonSessionId = null; // new folder needs new upload session if NVIDIA CUDA engine used
 
   resetResultsUI();
   showInputPreview(0);
@@ -2644,6 +2741,7 @@ async function init() {
   });
 
   // Folder Upload & Drag/Drop
+  $('clearFolderBtn').addEventListener('click', clearLoadedFolder);
   $('uploadFolderBtn').addEventListener('click', () => $('folderInput').click());
   $('folderInput').addEventListener('change', (e) => {
     if (e.target.files?.length) loadImageFiles(e.target.files);

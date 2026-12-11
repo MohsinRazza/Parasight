@@ -451,6 +451,13 @@ select {
   gap: 9px;
 }
 
+.panel-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .panel-title {
   font-size: 15px;
   font-weight: 800;
