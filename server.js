@@ -307,6 +307,55 @@ const server = http.createServer(async (req, res) => {
         return sampled;
       };
 
+      const sanitizeStats = (s) => {
+        if (!s || typeof s !== 'object') return null;
+        const keys = ['minMs', 'maxMs', 'avgMs', 'medianMs', 'p95Ms', 'stdDevMs'];
+        const out = {};
+        let hasAny = false;
+        for (const k of keys) {
+          const val = Number(s[k]);
+          if (Number.isFinite(val) && val >= 0) {
+            out[k] = +val.toFixed(3);
+            hasAny = true;
+          }
+        }
+        return hasAny ? out : null;
+      };
+
+      const sanitizeMeta = (m) => {
+        if (!m || typeof m !== 'object') return null;
+        const out = {};
+        if (Number.isFinite(Number(m.workers))) out.workers = Number(m.workers);
+        if (Number.isFinite(Number(m.batchSize))) out.batchSize = Number(m.batchSize);
+        if (Number.isFinite(Number(m.cudaSms))) out.cudaSms = Number(m.cudaSms);
+        return Object.keys(out).length ? out : null;
+      };
+
+      const wallMsNum = Number(entry.wallMs);
+      const wallMs = Number.isFinite(wallMsNum) && wallMsNum > 0 ? +wallMsNum.toFixed(2) : null;
+      const cpuWallNum = Number(entry.cpuWallMs);
+      const cpuWallMs = isCompare && Number.isFinite(cpuWallNum) && cpuWallNum > 0 ? +cpuWallNum.toFixed(2) : null;
+      const gpuWallNum = Number(entry.gpuWallMs);
+      const gpuWallMs = isCompare && Number.isFinite(gpuWallNum) && gpuWallNum > 0 ? +gpuWallNum.toFixed(2) : null;
+
+      const speedupVal = isCompare && cpuTotalMs && gpuTotalMs ? +(cpuTotalMs / gpuTotalMs).toFixed(2) : null;
+      const cpuExecMeta = isCompare ? sanitizeMeta(entry.cpuExecMeta) : null;
+      const gpuExecMeta = isCompare ? sanitizeMeta(entry.gpuExecMeta) : null;
+      const singleExecMeta = !isCompare ? sanitizeMeta(entry.execMeta) : null;
+
+      const hwRaw = entry.hardware && typeof entry.hardware === 'object' ? entry.hardware : {};
+      const hardware = {
+        cpuModel: hwRaw.cpuModel ? String(hwRaw.cpuModel).slice(0, 120) : null,
+        cpuCores: Number.isFinite(Number(hwRaw.cpuCores)) ? Number(hwRaw.cpuCores) : null,
+        totalMemoryGB: Number.isFinite(Number(hwRaw.totalMemoryGB)) ? Number(hwRaw.totalMemoryGB) : null,
+        cudaDeviceName: hwRaw.cudaDeviceName ? String(hwRaw.cudaDeviceName).slice(0, 120) : null,
+        cudaSms: Number.isFinite(Number(hwRaw.cudaSms)) ? Number(hwRaw.cudaSms) : null,
+        webglRenderer: hwRaw.webglRenderer ? String(hwRaw.webglRenderer).slice(0, 140) : null,
+      };
+
+      const smCount = (gpuExecMeta && gpuExecMeta.cudaSms) || hardware.cudaSms || null;
+      const cudaSmEfficiency = speedupVal && smCount ? +(speedupVal / smCount).toFixed(4) : null;
+
       const record = {
         id: Date.now(),
         timestamp: new Date().toISOString(),
@@ -321,15 +370,29 @@ const server = http.createServer(async (req, res) => {
         resolution: String(entry.resolution || 'Original').slice(0, 40),
         operations: Array.isArray(entry.operations) ? entry.operations.slice(0, 8) : [],
         totalMs: +totalMs.toFixed(2),
+        wallMs,
+        overheadMs: wallMs !== null ? +Math.max(0, wallMs - totalMs).toFixed(2) : null,
         msPerImg: +(totalMs / count).toFixed(2),
         fps: +((count * 1000) / totalMs).toFixed(1),
         cpuTotalMs: cpuTotalMs !== null ? +cpuTotalMs.toFixed(2) : null,
         gpuTotalMs: gpuTotalMs !== null ? +gpuTotalMs.toFixed(2) : null,
+        cpuWallMs,
+        gpuWallMs,
+        cpuOverheadMs: cpuWallMs !== null && cpuTotalMs !== null ? +Math.max(0, cpuWallMs - cpuTotalMs).toFixed(2) : null,
+        gpuOverheadMs: gpuWallMs !== null && gpuTotalMs !== null ? +Math.max(0, gpuWallMs - gpuTotalMs).toFixed(2) : null,
         cpuMsPerImg: cpuTotalMs !== null ? +(cpuTotalMs / count).toFixed(2) : null,
         gpuMsPerImg: gpuTotalMs !== null ? +(gpuTotalMs / count).toFixed(2) : null,
         cpuFps: cpuTotalMs !== null ? +((count * 1000) / cpuTotalMs).toFixed(1) : null,
         gpuFps: gpuTotalMs !== null ? +((count * 1000) / gpuTotalMs).toFixed(1) : null,
-        speedup: isCompare && cpuTotalMs && gpuTotalMs ? +(cpuTotalMs / gpuTotalMs).toFixed(2) : null,
+        speedup: speedupVal,
+        cudaSmEfficiency,
+        stats: !isCompare ? sanitizeStats(entry.stats) : null,
+        cpuStats: isCompare ? sanitizeStats(entry.cpuStats) : null,
+        gpuStats: isCompare ? sanitizeStats(entry.gpuStats) : null,
+        execMeta: singleExecMeta,
+        cpuExecMeta,
+        gpuExecMeta,
+        hardware,
         perImageMs: !isCompare ? sanitizeSeries(entry.perImageMs) : null,
         cpuPerImageMs: isCompare ? sanitizeSeries(entry.cpuPerImageMs) : null,
         gpuPerImageMs: isCompare ? sanitizeSeries(entry.gpuPerImageMs) : null,

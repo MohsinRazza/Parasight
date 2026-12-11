@@ -120,7 +120,12 @@ def process_cpu_opencv(img_paths, out_dir, ops, target_wh, parallel=True):
             if (idx + 1) % 5 == 0 or idx + 1 == total:
                 print(json.dumps({"type": "progress", "done": idx + 1, "total": total}), flush=True)
 
-        return total_compute_s * 1000.0, f"OpenCV {cv2.__version__} (1-Thread Sequential)", per_image_ms
+        return (
+            total_compute_s * 1000.0,
+            f"OpenCV {cv2.__version__} (1-Thread Sequential)",
+            per_image_ms,
+            {"workers": 1, "batchSize": 1},
+        )
 
     workers = max(2, os.cpu_count() or 4)
     cv2.setNumThreads(1)
@@ -156,7 +161,12 @@ def process_cpu_opencv(img_paths, out_dir, ops, target_wh, parallel=True):
             done_count = min(total, start + len(chunk_paths))
             print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
 
-    return total_compute_s * 1000.0, f"OpenCV {cv2.__version__} ({workers}-Core Parallel)", per_image_ms
+    return (
+        total_compute_s * 1000.0,
+        f"OpenCV {cv2.__version__} ({workers}-Core Parallel)",
+        per_image_ms,
+        {"workers": workers, "batchSize": chunk_size},
+    )
 
 
 def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
@@ -172,6 +182,7 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
 
     device = torch.device("cuda")
     gpu_name = torch.cuda.get_device_name(0)
+    cuda_sms = int(torch.cuda.get_device_properties(0).multi_processor_count)
 
     gauss_5x5 = (
         torch.tensor(
@@ -289,7 +300,26 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
             print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
 
     mode_label = f"{gpu_name} (Batched Parallel)" if parallel else f"{gpu_name} (1-Image Sequential)"
-    return total_compute_s * 1000.0, mode_label, per_image_ms
+    return total_compute_s * 1000.0, mode_label, per_image_ms, {"cudaSms": cuda_sms, "batchSize": batch_size}
+
+
+def compute_series_stats(values):
+    if not values:
+        return None
+    arr = sorted(float(v) for v in values)
+    n = len(arr)
+    mean = sum(arr) / n
+    var = sum((x - mean) ** 2 for x in arr) / n
+    mid = arr[n // 2] if n % 2 == 1 else (arr[n // 2 - 1] + arr[n // 2]) / 2.0
+    p95_idx = min(n - 1, int(0.95 * (n - 1)))
+    return {
+        "minMs": round(arr[0], 3),
+        "maxMs": round(arr[-1], 3),
+        "avgMs": round(mean, 3),
+        "medianMs": round(mid, 3),
+        "p95Ms": round(arr[p95_idx], 3),
+        "stdDevMs": round(var ** 0.5, 3),
+    }
 
 
 def downsample_series(values, max_points=240):
@@ -339,14 +369,16 @@ def main():
     is_parallel = args.parallel == 1
 
     try:
+        t_wall0 = time.perf_counter()
         if args.mode == "gpu":
-            total_ms, device_name, per_image_ms = process_gpu_cuda(
+            total_ms, device_name, per_image_ms, exec_meta = process_gpu_cuda(
                 img_paths, out_dir, ops, target_wh, parallel=is_parallel
             )
         else:
-            total_ms, device_name, per_image_ms = process_cpu_opencv(
+            total_ms, device_name, per_image_ms, exec_meta = process_cpu_opencv(
                 img_paths, out_dir, ops, target_wh, parallel=is_parallel
             )
+        wall_ms = (time.perf_counter() - t_wall0) * 1000.0
 
         print(
             json.dumps(
@@ -354,7 +386,10 @@ def main():
                     "type": "done",
                     "count": len(img_paths),
                     "totalMs": round(total_ms, 3),
+                    "wallMs": round(wall_ms, 3),
                     "deviceName": device_name,
+                    "execMeta": exec_meta,
+                    "stats": compute_series_stats(per_image_ms),
                     "perImageMs": downsample_series(per_image_ms),
                 }
             ),

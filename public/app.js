@@ -877,6 +877,25 @@ async function ensurePythonSessionUploaded() {
   return sessionId;
 }
 
+function computeSeriesStats(values) {
+  if (!Array.isArray(values) || !values.length) return null;
+  const arr = values.map(Number).filter((v) => Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
+  if (!arr.length) return null;
+  const n = arr.length;
+  const mean = arr.reduce((s, v) => s + v, 0) / n;
+  const variance = arr.reduce((s, v) => s + (v - mean) * (v - mean), 0) / n;
+  const mid = n % 2 === 1 ? arr[Math.floor(n / 2)] : (arr[n / 2 - 1] + arr[n / 2]) / 2;
+  const p95Idx = Math.min(n - 1, Math.floor(0.95 * (n - 1)));
+  return {
+    minMs: +arr[0].toFixed(3),
+    maxMs: +arr[n - 1].toFixed(3),
+    avgMs: +mean.toFixed(3),
+    medianMs: +mid.toFixed(3),
+    p95Ms: +arr[p95Idx].toFixed(3),
+    stdDevMs: +Math.sqrt(variance).toFixed(3),
+  };
+}
+
 async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot, isParallel) {
   const total = state.files.length;
   const sessionId = await ensurePythonSessionUploaded();
@@ -911,12 +930,15 @@ async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot, 
       } else if (msg.type === 'done') {
         es.close();
         state.activeEventSource = null;
+        const perArr = Array.isArray(msg.perImageMs) ? msg.perImageMs : [];
         resolve({
           count: msg.count,
           totalMs: msg.totalMs,
-          wallMs: performance.now() - tWallStart,
+          wallMs: Number(msg.wallMs) || (performance.now() - tWallStart),
           deviceName: msg.deviceName,
-          perImageMs: Array.isArray(msg.perImageMs) ? msg.perImageMs : [],
+          execMeta: msg.execMeta || null,
+          stats: msg.stats || computeSeriesStats(perArr),
+          perImageMs: perArr,
           sessionId,
         });
       } else if (msg.type === 'error') {
@@ -1023,6 +1045,8 @@ async function runIntegratedPipeline(activeMode, opsSnapshot, isParallel) {
       totalMs: accumulatedMs,
       wallMs: performance.now() - tWallStart,
       lastDims,
+      stats: computeSeriesStats(perImageMs),
+      execMeta: { batchSize: GPU_BATCH },
       perImageMs,
       deviceName: `${gpuProcessor.renderer} (Batched Parallel)`,
     };
@@ -1090,6 +1114,8 @@ async function runIntegratedPipeline(activeMode, opsSnapshot, isParallel) {
       totalMs: accumulatedMs,
       wallMs: performance.now() - tWallStart,
       lastDims,
+      stats: computeSeriesStats(perImageMs),
+      execMeta: { workers: 1, batchSize: 1 },
       perImageMs,
       deviceName: `${clientCpuLabel} (1-Worker Sequential)`,
     };
@@ -1173,6 +1199,8 @@ async function runIntegratedPipeline(activeMode, opsSnapshot, isParallel) {
     totalMs: accumulatedMs,
     wallMs: performance.now() - tWallStart,
     lastDims,
+    stats: computeSeriesStats(perImageMs),
+    execMeta: { workers: workerCount, batchSize: chunkSize },
     perImageMs,
     deviceName: `${clientCpuLabel} (${workerCount}-Worker Parallel)`,
   };
@@ -1304,6 +1332,15 @@ async function processFolder(runBoth = false) {
       const initialIdx = state.inputIndex < count ? state.inputIndex : 0;
       await showResultPreview(initialIdx);
 
+      const hardwareSnapshot = {
+        cpuModel: state.systemInfo.cpuModel || null,
+        cpuCores: navigator.hardwareConcurrency || state.systemInfo.cpuCores || null,
+        totalMemoryGB: state.systemInfo.totalMemoryGB || null,
+        cudaDeviceName: state.systemInfo.cudaDeviceName || null,
+        cudaSms: state.systemInfo.cudaSms || null,
+        webglRenderer: gpuProcessor.supported ? gpuProcessor.renderer : null,
+      };
+
       const resp = await fetch('/api/benchmarks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1319,9 +1356,18 @@ async function processFolder(runBoth = false) {
           resolution: gpuSummary.resLabel,
           operations: getOpsLabels(opsSnapshot),
           totalMs: gpuSummary.totalMs,
+          wallMs: gpuSummary.wallMs || null,
           cpuTotalMs: cpuSummary.totalMs,
           gpuTotalMs: gpuSummary.totalMs,
+          cpuWallMs: cpuSummary.wallMs || null,
+          gpuWallMs: gpuSummary.wallMs || null,
           speedup,
+          stats: gpuSummary.stats || null,
+          cpuStats: cpuSummary.stats || null,
+          gpuStats: gpuSummary.stats || null,
+          cpuExecMeta: cpuSummary.execMeta || null,
+          gpuExecMeta: gpuSummary.execMeta || null,
+          hardware: hardwareSnapshot,
           cpuPerImageMs: cpuSummary.perImageMs || [],
           gpuPerImageMs: gpuSummary.perImageMs || [],
         }),
@@ -1377,6 +1423,15 @@ async function processFolder(runBoth = false) {
     const initialIdx = state.inputIndex < summary.count ? state.inputIndex : 0;
     await showResultPreview(initialIdx);
 
+    const hardwareSnapshot = {
+      cpuModel: state.systemInfo.cpuModel || null,
+      cpuCores: navigator.hardwareConcurrency || state.systemInfo.cpuCores || null,
+      totalMemoryGB: state.systemInfo.totalMemoryGB || null,
+      cudaDeviceName: state.systemInfo.cudaDeviceName || null,
+      cudaSms: state.systemInfo.cudaSms || null,
+      webglRenderer: gpuProcessor.supported ? gpuProcessor.renderer : null,
+    };
+
     const resp = await fetch('/api/benchmarks', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1390,7 +1445,11 @@ async function processFolder(runBoth = false) {
         resolution: summary.resLabel,
         operations: getOpsLabels(opsSnapshot),
         totalMs: summary.totalMs,
+        wallMs: summary.wallMs || null,
         speedup: null,
+        stats: summary.stats || null,
+        execMeta: summary.execMeta || null,
+        hardware: hardwareSnapshot,
         perImageMs: summary.perImageMs || [],
       }),
     });
