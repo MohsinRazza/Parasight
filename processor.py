@@ -165,6 +165,11 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
     if cv2 is None or np is None:
         raise RuntimeError("OpenCV (cv2) and NumPy are required.")
 
+    print(
+        json.dumps({"type": "status", "message": "Initializing NVIDIA CUDA GPU..."}),
+        flush=True,
+    )
+
     device = torch.device("cuda")
     gpu_name = torch.cuda.get_device_name(0)
 
@@ -194,9 +199,10 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
     ).view(1, 1, 3, 3)
 
     # Warmup CUDA kernels so initialization does not skew measurement
-    dummy = torch.zeros((1, 3, 64, 64), dtype=torch.float32, device=device)
-    _ = F.conv2d(dummy[:, 0:1], gauss_5x5, padding=2)
-    torch.cuda.synchronize()
+    with torch.inference_mode():
+        dummy = torch.zeros((1, 3, 64, 64), dtype=torch.float32, device=device)
+        _ = F.conv2d(dummy[:, 0:1], gauss_5x5, padding=2)
+        torch.cuda.synchronize()
 
     # Sequential processes 1 image at a time; Parallel batches 4 images across CUDA SMs
     batch_size = 4 if (parallel and target_wh is not None and "resize" in ops) else 1
@@ -204,75 +210,83 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
     total_compute_s = 0.0
     per_image_ms = []
 
-    for start in range(0, total, batch_size):
-        chunk_paths = img_paths[start : start + batch_size]
-        rgb_list = []
-        valid_indices = []
+    print(
+        json.dumps({"type": "progress", "done": 0, "total": total}),
+        flush=True,
+    )
 
-        for offset, p in enumerate(chunk_paths):
-            bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
-            if bgr is not None:
-                rgb_list.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-                valid_indices.append(start + offset)
+    with torch.inference_mode():
+        for start in range(0, total, batch_size):
+            chunk_paths = img_paths[start : start + batch_size]
+            rgb_list = []
+            valid_indices = []
 
-        if not rgb_list:
-            continue
+            for offset, p in enumerate(chunk_paths):
+                bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+                if bgr is not None:
+                    rgb_list.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                    valid_indices.append(start + offset)
 
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
+            if not rgb_list:
+                done_count = min(total, start + len(chunk_paths))
+                print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
+                continue
 
-        if target_wh is not None and "resize" in ops:
-            target_hw = (target_wh[1], target_wh[0])
-            tensors = [
-                F.interpolate(
-                    torch.from_numpy(im).to(device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float() / 255.0,
-                    size=target_hw,
-                    mode="bilinear",
-                    align_corners=False,
-                )
-                for im in rgb_list
-            ]
-            batch = torch.cat(tensors, dim=0)
-        else:
-            batch = torch.from_numpy(rgb_list[0]).to(device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
 
-        cur = batch
-        if "grayscale" in ops:
-            cur = 0.299 * cur[:, 0:1] + 0.587 * cur[:, 1:2] + 0.114 * cur[:, 2:3]
-
-        if "gaussian" in ops:
-            c = cur.shape[1]
-            kernel = gauss_5x5.repeat(c, 1, 1, 1)
-            cur = F.conv2d(F.pad(cur, (2, 2, 2, 2), mode="replicate"), kernel, groups=c)
-
-        if "sobel" in ops:
-            gray = (
-                0.299 * cur[:, 0:1] + 0.587 * cur[:, 1:2] + 0.114 * cur[:, 2:3]
-                if cur.shape[1] == 3
-                else cur
-            )
-            padded = F.pad(gray, (1, 1, 1, 1), mode="replicate")
-            gx = F.conv2d(padded, sobel_x)
-            gy = F.conv2d(padded, sobel_y)
-            cur = torch.clamp(torch.sqrt(gx * gx + gy * gy + 1e-6), 0.0, 1.0)
-
-        out_u8 = (torch.clamp(cur, 0.0, 1.0) * 255.0).byte().cpu().numpy()
-        torch.cuda.synchronize()
-        dt_s = time.perf_counter() - t0
-        total_compute_s += dt_s
-        per_item_ms = round((dt_s * 1000.0) / max(1, len(rgb_list)), 3)
-        per_image_ms.extend([per_item_ms] * len(rgb_list))
-
-        for b_idx, out_idx in enumerate(valid_indices):
-            arr = out_u8[b_idx]
-            if arr.shape[0] == 1:
-                img_out = arr[0]
+            if target_wh is not None and "resize" in ops:
+                target_hw = (target_wh[1], target_wh[0])
+                tensors = [
+                    F.interpolate(
+                        torch.from_numpy(im).to(device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float() / 255.0,
+                        size=target_hw,
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                    for im in rgb_list
+                ]
+                batch = torch.cat(tensors, dim=0)
             else:
-                img_out = cv2.cvtColor(np.transpose(arr, (1, 2, 0)), cv2.COLOR_RGB2BGR)
-            cv2.imwrite(str(out_dir / f"{out_idx:06d}.png"), img_out)
+                batch = torch.from_numpy(rgb_list[0]).to(device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float() / 255.0
 
-        done_count = min(total, start + len(chunk_paths))
-        print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
+            cur = batch
+            if "grayscale" in ops:
+                cur = 0.299 * cur[:, 0:1] + 0.587 * cur[:, 1:2] + 0.114 * cur[:, 2:3]
+
+            if "gaussian" in ops:
+                c = cur.shape[1]
+                kernel = gauss_5x5.repeat(c, 1, 1, 1)
+                cur = F.conv2d(F.pad(cur, (2, 2, 2, 2), mode="replicate"), kernel, groups=c)
+
+            if "sobel" in ops:
+                gray = (
+                    0.299 * cur[:, 0:1] + 0.587 * cur[:, 1:2] + 0.114 * cur[:, 2:3]
+                    if cur.shape[1] == 3
+                    else cur
+                )
+                padded = F.pad(gray, (1, 1, 1, 1), mode="replicate")
+                gx = F.conv2d(padded, sobel_x)
+                gy = F.conv2d(padded, sobel_y)
+                cur = torch.clamp(torch.sqrt(gx * gx + gy * gy + 1e-6), 0.0, 1.0)
+
+            out_u8 = (torch.clamp(cur, 0.0, 1.0) * 255.0).byte().cpu().numpy()
+            torch.cuda.synchronize()
+            dt_s = time.perf_counter() - t0
+            total_compute_s += dt_s
+            per_item_ms = round((dt_s * 1000.0) / max(1, len(rgb_list)), 3)
+            per_image_ms.extend([per_item_ms] * len(rgb_list))
+
+            for b_idx, out_idx in enumerate(valid_indices):
+                arr = out_u8[b_idx]
+                if arr.shape[0] == 1:
+                    img_out = arr[0]
+                else:
+                    img_out = cv2.cvtColor(np.transpose(arr, (1, 2, 0)), cv2.COLOR_RGB2BGR)
+                cv2.imwrite(str(out_dir / f"{out_idx:06d}.png"), img_out)
+
+            done_count = min(total, start + len(chunk_paths))
+            print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
 
     mode_label = f"{gpu_name} (Batched Parallel)" if parallel else f"{gpu_name} (1-Image Sequential)"
     return total_compute_s * 1000.0, mode_label, per_image_ms

@@ -827,8 +827,15 @@ async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot, 
     state.activeEventSource = es;
 
     es.onmessage = (e) => {
-      const msg = JSON.parse(e.data);
-      if (msg.type === 'progress') {
+      let msg;
+      try {
+        msg = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      if (msg.type === 'status') {
+        $('progressText').textContent = msg.message || `Initializing ${activeMode.toUpperCase()}...`;
+      } else if (msg.type === 'progress') {
         const pct = Math.round((msg.done / msg.total) * 100);
         $('progressFill').style.width = `${pct}%`;
         $('progressText').textContent = `Processing Python (${activeMode.toUpperCase()} · ${execLabel}): ${msg.done} / ${msg.total}`;

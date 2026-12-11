@@ -28,7 +28,7 @@ function probeOneBinary(bin) {
       resolve(null);
       return;
     }
-    execFile(bin, [path.join(__dirname, 'processor.py'), '--probe'], { encoding: 'utf8', timeout: 8000 }, (err, stdout) => {
+    execFile(bin, [path.join(__dirname, 'processor.py'), '--probe'], { encoding: 'utf8', timeout: 20000 }, (err, stdout) => {
       if (err) {
         resolve(null);
         return;
@@ -395,21 +395,52 @@ const server = http.createServer(async (req, res) => {
     const size = url.searchParams.get('size') || '1920x1080';
     const parallel = url.searchParams.get('parallel') === '0' ? '0' : '1';
 
+    req.setTimeout(0);
+    res.setTimeout(0);
     res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
     });
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+    // Flush initial SSE bytes immediately so Cloudflare/reverse proxies do not buffer the stream
+    res.write(': connected\n\n');
 
-    const child = spawn(pyInfo.bin, [
-      path.join(__dirname, 'processor.py'),
-      '--input-dir', paths.input,
-      '--output-dir', paths.output,
-      '--mode', mode,
-      '--ops', ops,
-      '--size', size,
-      '--parallel', parallel,
-    ]);
+    const child = spawn(
+      pyInfo.bin,
+      [
+        path.join(__dirname, 'processor.py'),
+        '--input-dir', paths.input,
+        '--output-dir', paths.output,
+        '--mode', mode,
+        '--ops', ops,
+        '--size', size,
+        '--parallel', parallel,
+      ],
+      { env: { ...process.env, PYTHONUNBUFFERED: '1' } }
+    );
+
+    let doneOrErrorSent = false;
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': ping\n\n');
+      }
+    }, 4000);
+
+    const emitLine = (rawLine) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed || res.writableEnded) return;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed.type === 'done' || parsed.type === 'error') {
+          doneOrErrorSent = true;
+        }
+        res.write(`data: ${JSON.stringify(parsed)}\n\n`);
+      } catch {
+        // Ignore non-JSON diagnostic lines printed by native libraries (e.g. CUDA/OpenCV)
+      }
+    };
 
     let buffer = '';
     child.stdout.on('data', (chunk) => {
@@ -417,7 +448,7 @@ const server = http.createServer(async (req, res) => {
       const lines = buffer.split('\n');
       buffer = lines.pop() || '';
       for (const line of lines) {
-        if (line.trim()) res.write(`data: ${line.trim()}\n\n`);
+        emitLine(line);
       }
     });
 
@@ -426,16 +457,32 @@ const server = http.createServer(async (req, res) => {
       stderrText += chunk.toString('utf8');
     });
 
+    child.on('error', (err) => {
+      clearInterval(heartbeat);
+      if (!res.writableEnded) {
+        doneOrErrorSent = true;
+        res.write(`data: ${JSON.stringify({ type: 'error', error: err.message || 'Failed to spawn Python processor' })}\n\n`);
+        res.end();
+      }
+    });
+
     child.on('close', (code) => {
-      if (buffer.trim()) res.write(`data: ${buffer.trim()}\n\n`);
-      if (code !== 0 && !res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ type: 'error', error: stderrText.trim() || `Python exited with code ${code}` })}\n\n`);
+      clearInterval(heartbeat);
+      if (buffer.trim()) emitLine(buffer);
+      if (!doneOrErrorSent && !res.writableEnded) {
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'error',
+            error: stderrText.trim() || `Python processor exited unexpectedly (code ${code ?? 'unknown'})`,
+          })}\n\n`
+        );
       }
       if (!res.writableEnded) res.end();
     });
 
-    req.on('close', () => {
-      if (!child.killed) child.kill('SIGTERM');
+    res.on('close', () => {
+      clearInterval(heartbeat);
+      if (!res.writableEnded && !child.killed) child.kill('SIGTERM');
     });
     return;
   }
