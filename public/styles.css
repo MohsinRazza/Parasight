@@ -846,36 +846,50 @@ select {
 }
 
 /* -------------------------------------------------------------
-   RIGHT PANEL BOTTOM: CLEAN RESULTS METRICS
+   RIGHT PANEL TOP: PROMINENT CS-424 PERFORMANCE METRICS
    ------------------------------------------------------------- */
-.metrics-footer {
+.metrics-top {
   flex-shrink: 0;
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 9px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
 }
 
 .metric-box {
   background-color: var(--bg-subtle);
   border: 1px solid var(--border-color);
-  border-radius: 9px;
-  padding: 9px 11px;
+  border-radius: 10px;
+  padding: 9px 10px;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
+}
+
+.metric-box.accent-primary {
+  background-color: var(--status-green-light);
+  border-color: rgba(34, 197, 94, 0.38);
 }
 
 .metric-box.accent {
   background-color: var(--accent-orange-light);
-  border-color: rgba(232, 131, 56, 0.4);
+  border-color: rgba(232, 131, 56, 0.45);
+}
+
+.metric-box.accent-blue {
+  background-color: var(--status-blue-light);
+  border-color: rgba(59, 130, 246, 0.4);
 }
 
 .metric-label {
-  font-size: 10px;
-  font-weight: 700;
+  font-size: 9.5px;
+  font-weight: 800;
   text-transform: uppercase;
-  letter-spacing: 0.4px;
+  letter-spacing: 0.45px;
   color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .metric-value {
@@ -885,12 +899,29 @@ select {
   line-height: 1.2;
 }
 
+.metric-box.accent-primary .metric-value {
+  color: #15803D;
+}
+
+.dark-theme .metric-box.accent-primary .metric-value {
+  color: #4ADE80;
+}
+
 .metric-box.accent .metric-value {
   color: var(--accent-orange);
 }
 
+.metric-box.accent-blue .metric-value {
+  color: #2563EB;
+}
+
+.dark-theme .metric-box.accent-blue .metric-value {
+  color: #60A5FA;
+}
+
 .metric-sub {
   font-size: 10.5px;
+  font-weight: 600;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -1147,37 +1178,79 @@ select {
 
 .history-metrics-row {
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: 10px;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
 }
 
 .hm-item {
   background-color: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   border-radius: 9px;
-  padding: 9px 12px;
+  padding: 9px 10px;
+  min-width: 0;
+}
+
+.hm-item.accent-primary {
+  background-color: var(--status-green-light);
+  border-color: rgba(34, 197, 94, 0.35);
+}
+
+.hm-item.accent {
+  background-color: var(--accent-orange-light);
+  border-color: rgba(232, 131, 56, 0.42);
+}
+
+.hm-item.accent-blue {
+  background-color: var(--status-blue-light);
+  border-color: rgba(59, 130, 246, 0.38);
 }
 
 .hm-k {
-  font-size: 10px;
-  font-weight: 700;
+  font-size: 9.5px;
+  font-weight: 800;
   text-transform: uppercase;
   letter-spacing: 0.4px;
   color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hm-v {
-  font-size: 15.5px;
+  font-size: 15px;
   font-weight: 800;
   color: var(--text-primary);
   margin-top: 3px;
 }
 
+.hm-item.accent-primary .hm-v {
+  color: #15803D;
+}
+
+.dark-theme .hm-item.accent-primary .hm-v {
+  color: #4ADE80;
+}
+
+.hm-item.accent .hm-v {
+  color: var(--accent-orange);
+}
+
+.hm-item.accent-blue .hm-v {
+  color: #2563EB;
+}
+
+.dark-theme .hm-item.accent-blue .hm-v {
+  color: #60A5FA;
+}
+
 .hm-sub {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--text-secondary);
   margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .history-devices-line {
@@ -1324,6 +1397,12 @@ select {
     flex-wrap: wrap;
     gap: 10px;
   }
+  .metrics-top {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .history-metrics-row {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 960px) {
@@ -1334,6 +1413,9 @@ select {
   .history-layout {
     grid-template-columns: 1fr;
     grid-template-rows: 180px 1fr;
+  }
+  .metrics-top {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .history-metrics-row {
     grid-template-columns: repeat(2, 1fr);

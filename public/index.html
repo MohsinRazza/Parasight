@@ -1,11 +1,19 @@
 <!doctype html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/png" href="/favicon-96x96.png" sizes="96x96" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="shortcut icon" href="/favicon.ico" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <meta name="apple-mobile-web-app-title" content="Parasight" />
+  <link rel="manifest" href="/site.webmanifest" />
   <title>Parasight — Parallel GPU Image Processing</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
+
 <body>
   <div id="spaShell" class="spa-shell light-theme">
     <!-- STICKY FULL-BLEED TOP HEADER -->
@@ -30,25 +38,31 @@
           <!-- Toggle 1: CPU / GPU -->
           <div id="deviceToggle" class="header-seg-toggle" role="group" aria-label="Execution Processor">
             <button type="button" class="seg-toggle-btn" data-device="cpu" title="Process using CPU">CPU</button>
-            <button type="button" class="seg-toggle-btn active" data-device="gpu" title="Process using GPU (Always Parallel)">GPU</button>
+            <button type="button" class="seg-toggle-btn active" data-device="gpu"
+              title="Process using GPU (Always Parallel)">GPU</button>
           </div>
 
           <!-- Toggle 2 (Shown on GPU): Integrated / CUDA -->
           <div id="engineToggle" class="header-seg-toggle" role="group" aria-label="GPU Architecture">
-            <button type="button" id="engineIntegratedBtn" class="seg-toggle-btn active" data-engine="integrated" title="Server Integrated GPU (OpenGL Shaders)">
+            <button type="button" id="engineIntegratedBtn" class="seg-toggle-btn active" data-engine="integrated"
+              title="Server Integrated GPU (OpenGL Shaders)">
               <span class="engine-dot"></span>
               <span>Integrated</span>
             </button>
-            <button type="button" id="engineCudaBtn" class="seg-toggle-btn" data-engine="nvidia" title="NVIDIA CUDA GPU (Server Python)">
+            <button type="button" id="engineCudaBtn" class="seg-toggle-btn" data-engine="nvidia"
+              title="NVIDIA CUDA GPU (Server Python)">
               <span class="engine-dot"></span>
               <span>CUDA</span>
             </button>
           </div>
 
           <!-- Toggle 3 (Shown on CPU): Sequential / Parallel -->
-          <div id="parallelToggle" class="header-seg-toggle" role="group" aria-label="CPU Execution Mode" style="display:none;">
-            <button type="button" class="seg-toggle-btn" data-parallel="sequential" title="Run CPU sequentially on 1 thread/worker">Sequential</button>
-            <button type="button" class="seg-toggle-btn active" data-parallel="parallel" title="Run CPU in parallel across multi-core workers/threads">Parallel</button>
+          <div id="parallelToggle" class="header-seg-toggle" role="group" aria-label="CPU Execution Mode"
+            style="display:none;">
+            <button type="button" class="seg-toggle-btn" data-parallel="sequential"
+              title="Run CPU sequentially on 1 thread/worker">Sequential</button>
+            <button type="button" class="seg-toggle-btn active" data-parallel="parallel"
+              title="Run CPU in parallel across multi-core workers/threads">Parallel</button>
           </div>
         </div>
       </div>
@@ -57,7 +71,8 @@
       <div class="header-actions">
         <button id="historyBtn" type="button" class="header-ctrl-btn" title="View Processing History & Graphs">
           <span id="historyBtnDefault" class="history-btn-inner">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"
+              stroke-linecap="round" stroke-linejoin="round">
               <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
               <path d="M3 3v5h5"></path>
               <path d="M12 7v5l4 2"></path>
@@ -66,7 +81,8 @@
             <span id="historyCountTag" class="history-count-tag">0</span>
           </span>
           <span id="historyBtnBack" class="history-btn-inner" style="display:none;">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"
+              stroke-linecap="round" stroke-linejoin="round">
               <path d="M19 12H5"></path>
               <polyline points="12 19 5 12 12 5"></polyline>
             </svg>
@@ -75,12 +91,16 @@
         </button>
 
         <button id="themeBtn" type="button" class="header-ctrl-btn icon-only" title="Toggle Dark / Light Mode">
-          <svg id="iconMoon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <svg id="iconMoon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
           </svg>
-          <svg id="iconSun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
+          <svg id="iconSun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
             <circle cx="12" cy="12" r="4"></circle>
-            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            <path
+              d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41">
+            </path>
           </svg>
         </button>
 
@@ -89,13 +109,44 @@
         <div id="teamPill" class="team-pill" role="button" tabindex="0">
           <div class="team-avatars">
             <div class="avatar-circle" style="z-index:3;">
-              <svg viewBox="0 0 36 36" fill="none"><circle cx="18" cy="18" r="18" fill="#EDE9FE"/><circle cx="18" cy="18" r="11" fill="#FDE68A"/><path d="M7 18C7 11.9 11.9 7 18 7C24.1 7 29 11.9 29 18C29 19.5 28 20 27 18C25.5 15 22 13 18 13C14 13 10.5 15 9 18C8 20 7 19.5 7 18Z" fill="#7C3AED"/><circle cx="14.5" cy="17.5" r="1.5" fill="#1F2937"/><circle cx="21.5" cy="17.5" r="1.5" fill="#1F2937"/><path d="M15.5 21C16.3 22 19.7 22 20.5 21" stroke="#1F2937" stroke-width="1.2" stroke-linecap="round"/></svg>
+              <svg viewBox="0 0 36 36" fill="none">
+                <circle cx="18" cy="18" r="18" fill="#EDE9FE" />
+                <circle cx="18" cy="18" r="11" fill="#FDE68A" />
+                <path
+                  d="M7 18C7 11.9 11.9 7 18 7C24.1 7 29 11.9 29 18C29 19.5 28 20 27 18C25.5 15 22 13 18 13C14 13 10.5 15 9 18C8 20 7 19.5 7 18Z"
+                  fill="#7C3AED" />
+                <circle cx="14.5" cy="17.5" r="1.5" fill="#1F2937" />
+                <circle cx="21.5" cy="17.5" r="1.5" fill="#1F2937" />
+                <path d="M15.5 21C16.3 22 19.7 22 20.5 21" stroke="#1F2937" stroke-width="1.2" stroke-linecap="round" />
+              </svg>
             </div>
             <div class="avatar-circle" style="z-index:2;">
-              <svg viewBox="0 0 36 36" fill="none"><circle cx="18" cy="18" r="18" fill="#CCFBF1"/><circle cx="18" cy="18" r="11" fill="#FED7AA"/><path d="M7 18C7 11.9 11.9 7 18 7C24.1 7 29 11.9 29 18C29 20 28 21 27 19C25 15.5 21.5 13.5 18 13.5C14.5 13.5 11 15.5 9 19C8 21 7 20 7 18Z" fill="#0D9488"/><circle cx="14.5" cy="17.5" r="2.6" stroke="#0F766E" stroke-width="1"/><circle cx="21.5" cy="17.5" r="2.6" stroke="#0F766E" stroke-width="1"/><circle cx="14.5" cy="17.5" r="1.1" fill="#115E59"/><circle cx="21.5" cy="17.5" r="1.1" fill="#115E59"/><path d="M15.5 21.5C16.5 22.5 19.5 22.5 20.5 21.5" stroke="#115E59" stroke-width="1.2" stroke-linecap="round"/></svg>
+              <svg viewBox="0 0 36 36" fill="none">
+                <circle cx="18" cy="18" r="18" fill="#CCFBF1" />
+                <circle cx="18" cy="18" r="11" fill="#FED7AA" />
+                <path
+                  d="M7 18C7 11.9 11.9 7 18 7C24.1 7 29 11.9 29 18C29 20 28 21 27 19C25 15.5 21.5 13.5 18 13.5C14.5 13.5 11 15.5 9 19C8 21 7 20 7 18Z"
+                  fill="#0D9488" />
+                <circle cx="14.5" cy="17.5" r="2.6" stroke="#0F766E" stroke-width="1" />
+                <circle cx="21.5" cy="17.5" r="2.6" stroke="#0F766E" stroke-width="1" />
+                <circle cx="14.5" cy="17.5" r="1.1" fill="#115E59" />
+                <circle cx="21.5" cy="17.5" r="1.1" fill="#115E59" />
+                <path d="M15.5 21.5C16.5 22.5 19.5 22.5 20.5 21.5" stroke="#115E59" stroke-width="1.2"
+                  stroke-linecap="round" />
+              </svg>
             </div>
             <div class="avatar-circle" style="z-index:1;">
-              <svg viewBox="0 0 36 36" fill="none"><circle cx="18" cy="18" r="18" fill="#FEF3C7"/><circle cx="18" cy="18" r="11" fill="#FED7AA"/><path d="M8 16C8 10.5 12.5 7 18 7C23.5 7 28 10.5 28 16C28 17 26 14.5 24 13C22 11.5 14 11.5 12 13C10 14.5 8 17 8 16Z" fill="#374151"/><circle cx="14.5" cy="17.5" r="1.5" fill="#1F2937"/><circle cx="21.5" cy="17.5" r="1.5" fill="#1F2937"/><path d="M15.5 21C16.5 22.4 19.5 22.4 20.5 21" stroke="#1F2937" stroke-width="1.2" stroke-linecap="round"/></svg>
+              <svg viewBox="0 0 36 36" fill="none">
+                <circle cx="18" cy="18" r="18" fill="#FEF3C7" />
+                <circle cx="18" cy="18" r="11" fill="#FED7AA" />
+                <path
+                  d="M8 16C8 10.5 12.5 7 18 7C23.5 7 28 10.5 28 16C28 17 26 14.5 24 13C22 11.5 14 11.5 12 13C10 14.5 8 17 8 16Z"
+                  fill="#374151" />
+                <circle cx="14.5" cy="17.5" r="1.5" fill="#1F2937" />
+                <circle cx="21.5" cy="17.5" r="1.5" fill="#1F2937" />
+                <path d="M15.5 21C16.5 22.4 19.5 22.4 20.5 21" stroke="#1F2937" stroke-width="1.2"
+                  stroke-linecap="round" />
+              </svg>
             </div>
           </div>
           <span class="team-text">Maliha · Anam · Mohsin</span>
@@ -119,18 +170,24 @@
             <h2 class="panel-title">Uploaded Images</h2>
             <span id="folderCountPill" class="count-pill">0 images</span>
           </div>
-          <input id="folderInput" type="file" webkitdirectory directory multiple accept="image/*" style="display:none;" />
+          <input id="folderInput" type="file" webkitdirectory directory multiple accept="image/*"
+            style="display:none;" />
           <div class="panel-top-actions">
-            <button id="clearFolderBtn" type="button" class="btn-secondary" title="Remove loaded folder" style="display:none;">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <button id="clearFolderBtn" type="button" class="btn-secondary" title="Remove loaded folder"
+              style="display:none;">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                stroke-linecap="round" stroke-linejoin="round">
                 <line x1="18" y1="6" x2="6" y2="18"></line>
                 <line x1="6" y1="6" x2="18" y2="18"></line>
               </svg>
               <span>Remove</span>
             </button>
             <button id="uploadFolderBtn" type="button" class="btn-secondary">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                stroke-linecap="round" stroke-linejoin="round">
+                <path
+                  d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z">
+                </path>
               </svg>
               <span>Upload Folder</span>
             </button>
@@ -140,17 +197,22 @@
         <div id="inputStage" class="image-stage">
           <div id="inputEmpty" class="empty-state">
             <div class="empty-icon">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path>
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round">
+                <path
+                  d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z">
+                </path>
                 <path d="M12 10v6"></path>
                 <path d="m9 13 3-3 3 3"></path>
               </svg>
             </div>
             <div class="empty-title">Select a Folder of Images</div>
             <div class="empty-desc">
-              Upload any folder with 100, 200, or 1000+ images (JPG, PNG, WEBP). Nothing runs until you click <strong>Process</strong>.
+              Upload any folder with 100, 200, or 1000+ images (JPG, PNG, WEBP). Nothing runs until you click
+              <strong>Process</strong>.
             </div>
-            <div id="serverDatasetBox" style="display:none; margin-top:10px; gap:8px; flex-wrap:wrap; justify-content:center;"></div>
+            <div id="serverDatasetBox"
+              style="display:none; margin-top:10px; gap:8px; flex-wrap:wrap; justify-content:center;"></div>
           </div>
 
           <img id="inputImg" class="stage-preview-img" alt="Uploaded input preview" style="display:none;" />
@@ -159,10 +221,16 @@
             <span id="inputFileLabel" class="stage-file-label">image.jpg</span>
             <div class="stage-nav-btns">
               <button id="prevInputBtn" type="button" class="mini-nav-btn" title="Previous image">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+                  stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="15 18 9 12 15 6"></polyline>
+                </svg>
               </button>
               <button id="nextInputBtn" type="button" class="mini-nav-btn" title="Next image">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+                  stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="9 18 15 12 9 6"></polyline>
+                </svg>
               </button>
             </div>
           </div>
@@ -187,7 +255,8 @@
               <span id="processBtnText">Process</span>
             </button>
 
-            <button id="processBothBtn" type="button" class="btn-process-both" disabled title="Run both CPU and GPU and compare speedup">
+            <button id="processBothBtn" type="button" class="btn-process-both" disabled
+              title="Run both CPU and GPU and compare speedup">
               <span id="processBothBtnText">Process Both</span>
             </button>
           </div>
@@ -202,7 +271,8 @@
             <span id="resultsModePill" class="count-pill">Waiting</span>
           </div>
           <button id="saveFolderBtn" type="button" class="btn-secondary" disabled>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+              stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
               <polyline points="7 10 12 15 17 10"></polyline>
               <line x1="12" x2="12" y1="15" y2="3"></line>
@@ -211,22 +281,54 @@
           </button>
         </div>
 
+        <div class="metrics-top">
+          <div class="metric-box accent-primary">
+            <span class="metric-label">Execution Time</span>
+            <span id="metricCompute" class="metric-value">--</span>
+            <span id="metricComputeSub" class="metric-sub">Pure compute time</span>
+          </div>
+          <div class="metric-box accent">
+            <span class="metric-label">Speedup</span>
+            <span id="metricSpeedup" class="metric-value">--</span>
+            <span id="metricCompareSub" class="metric-sub">Seq ÷ Parallel</span>
+          </div>
+          <div class="metric-box accent-blue">
+            <span class="metric-label">Efficiency</span>
+            <span id="metricEfficiency" class="metric-value">--</span>
+            <span id="metricEfficiencySub" class="metric-sub">Speedup ÷ Units</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Wall Time</span>
+            <span id="metricTime" class="metric-value">--</span>
+            <span id="metricWallSub" class="metric-sub">End-to-end stopwatch</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Throughput</span>
+            <span id="metricFps" class="metric-value">--</span>
+            <span id="metricMode" class="metric-sub">Frames / sec</span>
+          </div>
+        </div>
+
         <div id="outputStage" class="image-stage">
           <div id="outputEmpty" class="empty-state">
             <div class="empty-icon">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round">
                 <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
               </svg>
             </div>
             <div class="empty-title">Processed Output Area</div>
             <div class="empty-desc">
-              Processed images and CPU vs. GPU performance metrics will appear here after you click <strong>Process</strong>.
+              Processed images and CPU vs. GPU performance metrics will appear here after you click
+              <strong>Process</strong>.
             </div>
           </div>
 
           <div id="progressOverlay" class="progress-overlay" style="display:none;">
             <div id="progressText" class="progress-text">Processing 0 / 0...</div>
-            <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+            <div class="progress-track">
+              <div id="progressFill" class="progress-fill"></div>
+            </div>
           </div>
 
           <canvas id="outputCanvas" class="stage-preview-canvas" style="display:none;"></canvas>
@@ -236,35 +338,18 @@
             <span id="outputFileLabel" class="stage-file-label">output.png</span>
             <div class="stage-nav-btns">
               <button id="prevOutputBtn" type="button" class="mini-nav-btn" title="Previous result">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+                  stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="15 18 9 12 15 6"></polyline>
+                </svg>
               </button>
               <button id="nextOutputBtn" type="button" class="mini-nav-btn" title="Next result">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+                  stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="9 18 15 12 9 6"></polyline>
+                </svg>
               </button>
             </div>
-          </div>
-        </div>
-
-        <div class="metrics-footer">
-          <div class="metric-box">
-            <span class="metric-label">Wall Time</span>
-            <span id="metricTime" class="metric-value">--</span>
-            <span id="metricWallSub" class="metric-sub">End-to-end stopwatch</span>
-          </div>
-          <div class="metric-box">
-            <span class="metric-label">Compute</span>
-            <span id="metricCompute" class="metric-value">--</span>
-            <span id="metricComputeSub" class="metric-sub">Kernel / CPU time</span>
-          </div>
-          <div class="metric-box">
-            <span class="metric-label">Throughput</span>
-            <span id="metricFps" class="metric-value">--</span>
-            <span id="metricMode" class="metric-sub">Frames / sec</span>
-          </div>
-          <div class="metric-box accent">
-            <span class="metric-label">Speedup</span>
-            <span id="metricSpeedup" class="metric-value">--</span>
-            <span id="metricCompareSub" class="metric-sub">Use Process Both</span>
           </div>
         </div>
       </section>
@@ -273,7 +358,8 @@
     <!-- UNIFIED FULL-PAGE HISTORY & GRAPHS VIEW -->
     <section id="historyPage" class="history-page" style="display:none;" aria-label="Processing History">
       <div id="historyEmptyState" class="history-empty" style="display:none;">
-        No folders have been processed yet. Click <strong>Back</strong> in the top bar, upload a folder, and click <strong>Process</strong> or <strong>Process Both</strong> to record execution statistics and performance graphs.
+        No folders have been processed yet. Click <strong>Back</strong> in the top bar, upload a folder, and click
+        <strong>Process</strong> or <strong>Process Both</strong> to record execution statistics and performance graphs.
       </div>
 
       <div id="historyLayout" class="history-layout">
@@ -284,7 +370,8 @@
               <h2 class="history-sidebar-title">History Runs</h2>
               <span id="historySidebarMeta" class="history-sidebar-meta">0 runs</span>
             </div>
-            <button id="clearHistoryBtn" type="button" class="btn-secondary btn-compact" title="Clear all history">Clear</button>
+            <button id="clearHistoryBtn" type="button" class="btn-secondary btn-compact"
+              title="Clear all history">Clear</button>
           </div>
           <div id="historyList" class="history-sidebar-list"></div>
         </aside>
@@ -352,4 +439,5 @@
 
   <script src="/app.js"></script>
 </body>
+
 </html>
