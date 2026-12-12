@@ -84,6 +84,8 @@ async function detectPythonBinary() {
 }
 
 let pythonInfoPromise = detectPythonBinary();
+const pythonProgressMap = new Map();
+const pythonChildMap = new Map();
 
 function getPythonInfo(refresh = false) {
   if (refresh) pythonInfoPromise = detectPythonBinary();
@@ -645,8 +647,42 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (req.method === 'GET' && url.pathname === '/api/python/progress') {
+    const sid = url.searchParams.get('sessionId') || '';
+    const entry = pythonProgressMap.get(sid);
+    if (!entry) {
+      return sendJson(res, 200, { found: false, done: 0, total: 0, status: '', finished: false });
+    }
+    const includeResult = url.searchParams.get('includeResult') === '1';
+    return sendJson(res, 200, {
+      found: true,
+      done: entry.done,
+      total: entry.total,
+      status: entry.status,
+      finished: entry.finished,
+      error: entry.error || null,
+      result: includeResult ? entry.result || null : null,
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/python/cancel') {
+    const sid = url.searchParams.get('sessionId') || '';
+    const child = pythonChildMap.get(sid);
+    if (child && !child.killed) {
+      child.kill('SIGTERM');
+    }
+    pythonChildMap.delete(sid);
+    const prog = pythonProgressMap.get(sid);
+    if (prog && !prog.finished) {
+      prog.finished = true;
+      prog.error = 'Cancelled';
+    }
+    return sendJson(res, 200, { cancelled: true });
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/python/process') {
-    const paths = getSessionPaths(url.searchParams.get('sessionId'));
+    const sessionId = url.searchParams.get('sessionId') || '';
+    const paths = getSessionPaths(sessionId);
     if (!paths || !fs.existsSync(paths.input)) {
       return sendJson(res, 404, { error: 'Session not found' });
     }
@@ -664,8 +700,19 @@ const server = http.createServer(async (req, res) => {
     const size = url.searchParams.get('size') || '1920x1080';
     const parallel = url.searchParams.get('parallel') === '0' ? '0' : '1';
 
+    pythonProgressMap.set(sessionId, {
+      done: 0,
+      total: 0,
+      status: `Initializing ${mode.toUpperCase()}...`,
+      finished: false,
+      error: null,
+      result: null,
+    });
+
     req.setTimeout(0);
     res.setTimeout(0);
+    if (req.socket && typeof req.socket.setNoDelay === 'function') req.socket.setNoDelay(true);
+    if (res.socket && typeof res.socket.setNoDelay === 'function') res.socket.setNoDelay(true);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -673,8 +720,8 @@ const server = http.createServer(async (req, res) => {
       'X-Accel-Buffering': 'no',
     });
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
-    // Flush initial SSE bytes immediately so Cloudflare/reverse proxies do not buffer the stream
-    res.write(': connected\n\n');
+    // Flush 4KB initial SSE comment padding so Cloudflare/reverse proxies stream immediately
+    res.write(`: connected ${' '.repeat(4096)}\n\n`);
 
     const child = spawn(
       pyInfo.bin,
@@ -689,23 +736,44 @@ const server = http.createServer(async (req, res) => {
       ],
       { env: { ...process.env, PYTHONUNBUFFERED: '1' } }
     );
+    pythonChildMap.set(sessionId, child);
 
     let doneOrErrorSent = false;
     const heartbeat = setInterval(() => {
       if (!res.writableEnded) {
-        res.write(': ping\n\n');
+        res.write(`: ping ${' '.repeat(256)}\n\n`);
       }
-    }, 4000);
+    }, 3000);
 
     const emitLine = (rawLine) => {
       const trimmed = rawLine.trim();
-      if (!trimmed || res.writableEnded) return;
+      if (!trimmed) return;
       try {
         const parsed = JSON.parse(trimmed);
+        const prog = pythonProgressMap.get(sessionId);
+        if (prog) {
+          if (parsed.type === 'status') {
+            prog.status = parsed.message || prog.status;
+          } else if (parsed.type === 'progress') {
+            prog.done = Number(parsed.done) || 0;
+            prog.total = Number(parsed.total) || prog.total;
+            prog.status = '';
+          } else if (parsed.type === 'done') {
+            prog.done = Number(parsed.count) || prog.total;
+            prog.total = Number(parsed.count) || prog.total;
+            prog.finished = true;
+            prog.result = parsed;
+          } else if (parsed.type === 'error') {
+            prog.finished = true;
+            prog.error = parsed.error || 'Python processing failed';
+          }
+        }
         if (parsed.type === 'done' || parsed.type === 'error') {
           doneOrErrorSent = true;
         }
-        res.write(`data: ${JSON.stringify(parsed)}\n\n`);
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify(parsed)}\n\n`);
+        }
       } catch {
         // Ignore non-JSON diagnostic lines printed by native libraries (e.g. CUDA/OpenCV)
       }
@@ -728,30 +796,40 @@ const server = http.createServer(async (req, res) => {
 
     child.on('error', (err) => {
       clearInterval(heartbeat);
+      pythonChildMap.delete(sessionId);
+      const errMsg = err.message || 'Failed to spawn Python processor';
+      const prog = pythonProgressMap.get(sessionId);
+      if (prog) {
+        prog.finished = true;
+        prog.error = errMsg;
+      }
       if (!res.writableEnded) {
         doneOrErrorSent = true;
-        res.write(`data: ${JSON.stringify({ type: 'error', error: err.message || 'Failed to spawn Python processor' })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: 'error', error: errMsg })}\n\n`);
         res.end();
       }
     });
 
     child.on('close', (code) => {
       clearInterval(heartbeat);
+      pythonChildMap.delete(sessionId);
       if (buffer.trim()) emitLine(buffer);
-      if (!doneOrErrorSent && !res.writableEnded) {
-        res.write(
-          `data: ${JSON.stringify({
-            type: 'error',
-            error: stderrText.trim() || `Python processor exited unexpectedly (code ${code ?? 'unknown'})`,
-          })}\n\n`
-        );
+      if (!doneOrErrorSent) {
+        const errMsg = stderrText.trim() || `Python processor exited unexpectedly (code ${code ?? 'unknown'})`;
+        const prog = pythonProgressMap.get(sessionId);
+        if (prog) {
+          prog.finished = true;
+          prog.error = errMsg;
+        }
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ type: 'error', error: errMsg })}\n\n`);
+        }
       }
       if (!res.writableEnded) res.end();
     });
 
     res.on('close', () => {
       clearInterval(heartbeat);
-      if (!res.writableEnded && !child.killed) child.kill('SIGTERM');
     });
     return;
   }

@@ -952,6 +952,80 @@ async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot, 
     const sseUrl = `/api/python/process?sessionId=${encodeURIComponent(sessionId)}&mode=${activeMode}&ops=${encodeURIComponent(opsList)}&size=${encodeURIComponent(sizeArg)}&parallel=${isParallel ? '1' : '0'}`;
     const es = new EventSource(sseUrl);
     state.activeEventSource = es;
+    let settled = false;
+    let lastDone = 0;
+
+    const cleanup = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (es) es.close();
+      if (state.activeEventSource === es) state.activeEventSource = null;
+    };
+
+    const finishDone = (msg) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const perArr = Array.isArray(msg.perImageMs) ? msg.perImageMs : [];
+      const clientWallMs = performance.now() - tWallStart;
+      const pythonWallMs = Number(msg.wallMs) || 0;
+      resolve({
+        count: msg.count,
+        totalMs: msg.totalMs,
+        wallMs: Math.max(pythonWallMs, clientWallMs),
+        uploadMs,
+        deviceName: msg.deviceName,
+        execMeta: msg.execMeta || null,
+        stats: msg.stats || computeSeriesStats(perArr),
+        perImageMs: perArr,
+        sessionId,
+      });
+    };
+
+    const finishError = (errMsg) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(errMsg || 'Python processing failed'));
+    };
+
+    const applyProgress = (doneVal, totalVal, statusText) => {
+      if (settled) return;
+      if (doneVal > 0 && doneVal >= lastDone) {
+        lastDone = doneVal;
+        const tot = totalVal || total;
+        const pct = Math.round((doneVal / tot) * 100);
+        $('progressFill').style.width = `${pct}%`;
+        $('progressText').textContent = `Processing Python (${activeMode.toUpperCase()} · ${execLabel}): ${doneVal} / ${tot}`;
+      } else if (statusText && lastDone === 0) {
+        $('progressText').textContent = statusText;
+      }
+    };
+
+    let pollTimer = setInterval(async () => {
+      if (settled) return;
+      if (state.cancelRequested) {
+        settled = true;
+        cleanup();
+        resolve(null);
+        return;
+      }
+      try {
+        const res = await fetch(`/api/python/progress?sessionId=${encodeURIComponent(sessionId)}&includeResult=1`);
+        if (!res.ok || settled) return;
+        const p = await res.json();
+        if (!p.found || settled) return;
+        applyProgress(p.done, p.total, p.status);
+        if (p.finished) {
+          if (p.error) finishError(p.error);
+          else if (p.result) finishDone(p.result);
+        }
+      } catch {
+        // Ignore transient poll errors while SSE/backend runs
+      }
+    }, 900);
 
     es.onmessage = (e) => {
       let msg;
@@ -961,43 +1035,43 @@ async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot, 
         return;
       }
       if (msg.type === 'status') {
-        $('progressText').textContent = msg.message || `Initializing ${activeMode.toUpperCase()}...`;
+        applyProgress(0, total, msg.message || `Initializing ${activeMode.toUpperCase()}...`);
       } else if (msg.type === 'progress') {
-        const pct = Math.round((msg.done / msg.total) * 100);
-        $('progressFill').style.width = `${pct}%`;
-        $('progressText').textContent = `Processing Python (${activeMode.toUpperCase()} · ${execLabel}): ${msg.done} / ${msg.total}`;
+        applyProgress(msg.done, msg.total, '');
       } else if (msg.type === 'done') {
-        es.close();
-        state.activeEventSource = null;
-        const perArr = Array.isArray(msg.perImageMs) ? msg.perImageMs : [];
-        const clientWallMs = performance.now() - tWallStart;
-        const pythonWallMs = Number(msg.wallMs) || 0;
-        resolve({
-          count: msg.count,
-          totalMs: msg.totalMs,
-          wallMs: Math.max(pythonWallMs, clientWallMs),
-          uploadMs,
-          deviceName: msg.deviceName,
-          execMeta: msg.execMeta || null,
-          stats: msg.stats || computeSeriesStats(perArr),
-          perImageMs: perArr,
-          sessionId,
-        });
+        finishDone(msg);
       } else if (msg.type === 'error') {
-        es.close();
-        state.activeEventSource = null;
-        reject(new Error(msg.error || 'Python processing failed'));
+        finishError(msg.error);
       }
     };
 
-    es.onerror = () => {
-      es.close();
-      state.activeEventSource = null;
+    es.onerror = async () => {
+      if (settled) return;
       if (state.cancelRequested) {
+        settled = true;
+        cleanup();
         resolve(null);
-      } else {
-        reject(new Error('Lost connection to Python processor'));
+        return;
       }
+      try {
+        const res = await fetch(`/api/python/progress?sessionId=${encodeURIComponent(sessionId)}&includeResult=1`);
+        if (res.ok) {
+          const p = await res.json();
+          if (p.found && p.finished && p.result) {
+            finishDone(p.result);
+            return;
+          }
+          if (p.found && !p.finished) {
+            // Backend is still running; let polling carry completion cleanly
+            es.close();
+            if (state.activeEventSource === es) state.activeEventSource = null;
+            return;
+          }
+        }
+      } catch {
+        // Fall through to error
+      }
+      finishError('Lost connection to Python processor');
     };
   });
 }
@@ -1274,6 +1348,9 @@ async function processFolder(runBoth = false) {
     if (state.activeEventSource) {
       state.activeEventSource.close();
       state.activeEventSource = null;
+    }
+    if (state.pythonSessionId) {
+      fetch(`/api/python/cancel?sessionId=${encodeURIComponent(state.pythonSessionId)}`, { method: 'POST' }).catch(() => {});
     }
     return;
   }

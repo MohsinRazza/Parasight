@@ -122,7 +122,7 @@ def process_cpu_opencv(img_paths, out_dir, ops, target_wh, parallel=True):
             total_compute_s += dt_s
             per_image_ms.append(round(dt_s * 1000.0, 3))
 
-            cv2.imwrite(str(out_dir / f"{idx:06d}.png"), cur)
+            cv2.imwrite(str(out_dir / f"{idx:06d}.png"), cur, [cv2.IMWRITE_PNG_COMPRESSION, 1])
             if (idx + 1) % 5 == 0 or idx + 1 == total:
                 print(json.dumps({"type": "progress", "done": idx + 1, "total": total}), flush=True)
 
@@ -136,6 +136,7 @@ def process_cpu_opencv(img_paths, out_dir, ops, target_wh, parallel=True):
     workers = max(2, os.cpu_count() or 4)
     cv2.setNumThreads(1)
     chunk_size = max(workers, 16)
+    png_flags = [cv2.IMWRITE_PNG_COMPRESSION, 1]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         for start in range(0, total, chunk_size):
@@ -161,8 +162,7 @@ def process_cpu_opencv(img_paths, out_dir, ops, target_wh, parallel=True):
             per_item_ms = round((dt_s * 1000.0) / max(1, len(loaded)), 3)
             per_image_ms.extend([per_item_ms] * len(loaded))
 
-            for out_idx, img_out in outputs:
-                cv2.imwrite(str(out_dir / f"{out_idx:06d}.png"), img_out)
+            list(pool.map(lambda it: cv2.imwrite(str(out_dir / f"{it[0]:06d}.png"), it[1], png_flags), outputs))
 
             done_count = min(total, start + len(chunk_paths))
             print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
@@ -281,14 +281,31 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
         flush=True,
     )
 
-    with torch.inference_mode():
+    png_flags = [int(cv2.IMWRITE_PNG_COMPRESSION), 1]
+    io_workers = min(4, max(2, os.cpu_count() or 2))
+
+    def _read_rgb(item):
+        idx_val, p = item
+        bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+        if bgr is None:
+            return None
+        return (idx_val, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+
+    def _write_batch(indices, out_u8):
+        for b_idx, out_idx in enumerate(indices):
+            arr = out_u8[b_idx]
+            if arr.shape[0] == 1:
+                img_out = arr[0]
+            else:
+                img_out = cv2.cvtColor(np.transpose(arr, (1, 2, 0)), cv2.COLOR_RGB2BGR)
+            cv2.imwrite(str(out_dir / f"{out_idx:06d}.png"), img_out, png_flags)
+
+    with torch.inference_mode(), concurrent.futures.ThreadPoolExecutor(max_workers=io_workers) as io_pool:
+        pending_writes = []
         for start in range(0, total, chunk_cap):
             chunk_paths = img_paths[start : start + chunk_cap]
-            loaded = []
-            for offset, p in enumerate(chunk_paths):
-                bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
-                if bgr is not None:
-                    loaded.append((start + offset, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
+            raw_loaded = list(io_pool.map(_read_rgb, [(start + offset, p) for offset, p in enumerate(chunk_paths)]))
+            loaded = [it for it in raw_loaded if it is not None]
 
             if not loaded:
                 done_count = min(total, start + len(chunk_paths))
@@ -328,16 +345,15 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
                 per_item_ms = round((dt_s * 1000.0) / max(1, len(rgb_list)), 3)
                 per_image_ms.extend([per_item_ms] * len(rgb_list))
 
-                for b_idx, out_idx in enumerate(valid_indices):
-                    arr = out_u8[b_idx]
-                    if arr.shape[0] == 1:
-                        img_out = arr[0]
-                    else:
-                        img_out = cv2.cvtColor(np.transpose(arr, (1, 2, 0)), cv2.COLOR_RGB2BGR)
-                    cv2.imwrite(str(out_dir / f"{out_idx:06d}.png"), img_out)
+                while len(pending_writes) >= 4:
+                    pending_writes.pop(0).result()
+                pending_writes.append(io_pool.submit(_write_batch, valid_indices, out_u8))
 
             done_count = min(total, start + len(chunk_paths))
             print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
+
+        for fut in pending_writes:
+            fut.result()
 
     mode_label = (
         f"{gpu_name} (Batched ×{max_batch_used})"
