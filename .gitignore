@@ -74,3 +74,4 @@ logs/
 Thumbs.db
 exclude
 .parasight_ready*
+datasets/

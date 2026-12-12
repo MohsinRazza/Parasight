@@ -454,6 +454,7 @@ const state = {
   files: [],
   folderName: '',
   folderKey: '',
+  isServerDataset: false,
   inputIndex: 0,
   inputObjectUrl: null,
   pythonSessionId: null, // cached uploaded session for current folder
@@ -615,8 +616,10 @@ function showInputPreview(index) {
   state.inputIndex = Math.max(0, Math.min(index, total - 1));
   const file = state.files[state.inputIndex];
 
-  if (state.inputObjectUrl) URL.revokeObjectURL(state.inputObjectUrl);
-  state.inputObjectUrl = URL.createObjectURL(file);
+  if (state.inputObjectUrl) {
+    URL.revokeObjectURL(state.inputObjectUrl);
+    state.inputObjectUrl = null;
+  }
 
   stage.classList.add('has-image');
   emptyEl.style.display = 'none';
@@ -626,7 +629,12 @@ function showInputPreview(index) {
   imgEl.onload = () => {
     $('inputFileLabel').textContent = `${state.inputIndex + 1} / ${total} · ${file.name} (${imgEl.naturalWidth}×${imgEl.naturalHeight})`;
   };
-  imgEl.src = state.inputObjectUrl;
+  if (file.isServerOnly && state.pythonSessionId) {
+    imgEl.src = `/api/python/input-preview?sessionId=${encodeURIComponent(state.pythonSessionId)}&index=${state.inputIndex}`;
+  } else {
+    state.inputObjectUrl = URL.createObjectURL(file);
+    imgEl.src = state.inputObjectUrl;
+  }
 
   $('folderCountPill').textContent = state.folderName
     ? `${total} images · ${state.folderName}`
@@ -830,7 +838,7 @@ async function ensurePythonSessionUploaded() {
     const sessRes = await fetch('/api/python/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ folderKey: state.folderKey, total }),
+      body: JSON.stringify({ folderKey: state.folderKey, folderName: state.folderName, total }),
     });
     if (!sessRes.ok) throw new Error('Failed to create Python session');
     const sessData = await sessRes.json();
@@ -847,12 +855,12 @@ async function ensurePythonSessionUploaded() {
     if (!existingSet.has(i)) missingIndices.push(i);
   }
 
-  const MAX_ITEMS = 40;
-  const MAX_BYTES = 6 * 1024 * 1024;
+  const MAX_ITEMS = 60;
+  const MAX_BYTES = 8 * 1024 * 1024;
+  const batches = [];
   let cursor = 0;
 
   while (cursor < missingIndices.length) {
-    if (state.cancelRequested) throw new Error('Cancelled');
     const batchIndices = [];
     let batchBytes = 0;
 
@@ -864,30 +872,44 @@ async function ensurePythonSessionUploaded() {
       batchBytes += fSize;
       cursor++;
     }
-
-    const payloadFiles = await Promise.all(
-      batchIndices.map(async (idx) => {
-        const f = state.files[idx];
-        return {
-          index: idx,
-          name: f.name,
-          dataUrl: await fileToDataUrl(f),
-        };
-      })
-    );
-
-    const upRes = await fetch('/api/python/upload-batch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, files: payloadFiles }),
-    });
-    if (!upRes.ok) throw new Error('Failed uploading images to Python backend');
-
-    const uploadedCount = existingSet.size + cursor;
-    const pct = Math.round((uploadedCount / total) * 100);
-    $('progressFill').style.width = `${pct}%`;
-    $('progressText').textContent = `Sending to Python backend: ${uploadedCount} / ${total}`;
+    batches.push(batchIndices);
   }
+
+  let nextBatch = 0;
+  let uploadedNew = 0;
+  const UPLOAD_CONCURRENCY = Math.min(3, Math.max(1, batches.length));
+
+  await Promise.all(
+    Array.from({ length: UPLOAD_CONCURRENCY }, async () => {
+      while (nextBatch < batches.length) {
+        if (state.cancelRequested) throw new Error('Cancelled');
+        const batchIndices = batches[nextBatch++];
+        const payloadFiles = await Promise.all(
+          batchIndices.map(async (idx) => {
+            const f = state.files[idx];
+            return {
+              index: idx,
+              name: f.name,
+              dataUrl: await fileToDataUrl(f),
+            };
+          })
+        );
+
+        const upRes = await fetch('/api/python/upload-batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId, files: payloadFiles }),
+        });
+        if (!upRes.ok) throw new Error('Failed uploading images to Python backend');
+
+        uploadedNew += batchIndices.length;
+        const uploadedCount = Math.min(total, existingSet.size + uploadedNew);
+        const pct = Math.round((uploadedCount / total) * 100);
+        $('progressFill').style.width = `${pct}%`;
+        $('progressText').textContent = `Sending to Python backend: ${uploadedCount} / ${total}`;
+      }
+    })
+  );
 
   return sessionId;
 }
@@ -1271,6 +1293,11 @@ async function processFolder(runBoth = false) {
   const execTypeLabel = runBoth
     ? (cpuIsParallel ? 'CPU Par vs GPU Par' : 'CPU Seq vs GPU Par')
     : (activeMode === 'gpu' ? 'Parallel' : cpuExecLabel);
+
+  if (state.isServerDataset && activeEngine !== 'nvidia') {
+    alert('This dataset is loaded directly on the server/Colab (CUDA & OpenCV CPU only). Click Remove and use Upload Folder to run local Browser Integrated mode.');
+    return;
+  }
 
   if (activeEngine === 'nvidia') {
     if (!state.systemInfo.pythonReady) {
@@ -2608,6 +2635,7 @@ function clearLoadedFolder() {
   state.files = [];
   state.folderName = '';
   state.folderKey = '';
+  state.isServerDataset = false;
   state.inputIndex = 0;
   state.pythonSessionId = null;
 
@@ -2639,11 +2667,60 @@ function loadImageFiles(fileList) {
 
   state.folderName = folderName;
   state.folderKey = nextKey;
+  state.isServerDataset = false;
   state.files = images;
   state.inputIndex = 0;
 
   resetResultsUI();
   showInputPreview(0);
+}
+
+async function loadServerDataset(datasetName) {
+  if (state.isProcessing) return;
+  try {
+    const res = await fetch('/api/python/use-server-dataset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ datasetName }),
+    });
+    if (!res.ok) throw new Error('Failed to load server dataset');
+    const data = await res.json();
+    if (state.inputObjectUrl) {
+      URL.revokeObjectURL(state.inputObjectUrl);
+      state.inputObjectUrl = null;
+    }
+    state.pythonSessionId = data.sessionId;
+    state.folderName = data.folderName || datasetName;
+    state.folderKey = `server_ds:${state.folderName}#${data.count}`;
+    state.isServerDataset = true;
+    state.files = (data.names || []).map((name, idx) => ({ name, index: idx, isServerOnly: true }));
+    state.inputIndex = 0;
+
+    resetResultsUI();
+    showInputPreview(0);
+  } catch (err) {
+    alert(err.message || 'Could not load server dataset');
+  }
+}
+
+function renderServerDatasetOptions(datasets) {
+  const box = $('serverDatasetBox');
+  if (!box) return;
+  if (!Array.isArray(datasets) || datasets.length === 0) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  box.style.display = 'flex';
+  box.innerHTML = datasets
+    .map(
+      (ds) =>
+        `<button type="button" class="btn-secondary btn-compact server-ds-btn" data-dataset="${escapeHtml(ds.name)}" title="Load dataset already on server/Colab without uploading">${escapeHtml(ds.name)} (${ds.count} imgs)</button>`
+    )
+    .join('');
+  box.querySelectorAll('.server-ds-btn').forEach((btn) => {
+    btn.addEventListener('click', () => loadServerDataset(btn.dataset.dataset));
+  });
 }
 
 async function readDroppedEntries(dataTransfer) {
@@ -2691,11 +2768,12 @@ async function init() {
   updateHeaderTogglesUI();
   updateOperationUI();
 
-  // Auto-detect NVIDIA CUDA vs. Integrated GPU
+  // Auto-detect NVIDIA CUDA vs. Integrated GPU + optional preloaded server datasets
   try {
-    const [sysRes, benchRes] = await Promise.all([
+    const [sysRes, benchRes, dsRes] = await Promise.all([
       fetch('/api/system-info'),
       fetch('/api/benchmarks'),
+      fetch('/api/python/datasets').catch(() => null),
     ]);
     if (sysRes.ok) {
       const sys = await sysRes.json();
@@ -2707,6 +2785,10 @@ async function init() {
       const data = await benchRes.json();
       state.history = data.history || [];
       renderHistoryPage();
+    }
+    if (dsRes && dsRes.ok) {
+      const dsData = await dsRes.json();
+      renderServerDatasetOptions(dsData.datasets || []);
     }
   } catch {
     state.engine = 'integrated';

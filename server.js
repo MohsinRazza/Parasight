@@ -9,6 +9,8 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const RESULTS_DIR = path.join(__dirname, 'results');
 const HISTORY_FILE = path.join(RESULTS_DIR, 'web_benchmarks.json');
 const SESSIONS_ROOT = path.join(os.tmpdir(), 'parasight-sessions');
+const DATASETS_DIR = process.env.PARASIGHT_DATASETS_DIR || path.join(__dirname, 'datasets');
+const VALID_IMG_EXT = /\.(jpe?g|png|webp|bmp)$/i;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -18,6 +20,8 @@ const MIME_TYPES = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
 };
@@ -434,6 +438,101 @@ const server = http.createServer(async (req, res) => {
       .sort((a, b) => a - b);
   };
 
+  const resolveServerDataset = (name) => {
+    const clean = String(name || '').trim();
+    if (!clean || clean.includes('/') || clean.includes('\\') || clean.includes('..')) return null;
+    if (!fs.existsSync(DATASETS_DIR)) return null;
+    const candidate = path.resolve(DATASETS_DIR, clean);
+    if (!candidate.startsWith(path.resolve(DATASETS_DIR) + path.sep)) return null;
+    if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) return null;
+    const files = fs.readdirSync(candidate).filter((f) => VALID_IMG_EXT.test(f)).sort();
+    if (!files.length) return null;
+    return { name: clean, dir: candidate, files };
+  };
+
+  const listServerDatasets = () => {
+    if (!fs.existsSync(DATASETS_DIR)) return [];
+    const entries = fs.readdirSync(DATASETS_DIR, { withFileTypes: true });
+    const out = [];
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const ds = resolveServerDataset(ent.name);
+      if (ds) out.push({ name: ds.name, count: ds.files.length });
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  };
+
+  const linkDatasetToSession = (ds, inputDir) => {
+    ds.files.forEach((fname, idx) => {
+      const ext = path.extname(fname).toLowerCase() || '.jpg';
+      const src = path.join(ds.dir, fname);
+      const dst = path.join(inputDir, `${String(idx).padStart(6, '0')}${ext}`);
+      if (fs.existsSync(dst)) return;
+      try {
+        fs.symlinkSync(src, dst);
+      } catch {
+        fs.copyFileSync(src, dst);
+      }
+    });
+  };
+
+  if (req.method === 'GET' && url.pathname === '/api/python/datasets') {
+    return sendJson(res, 200, { datasets: listServerDatasets() });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/python/use-server-dataset') {
+    try {
+      const raw = await readRequestBody(req, 64 * 1024);
+      const body = raw.trim() ? JSON.parse(raw) : {};
+      const ds = resolveServerDataset(body.datasetName);
+      if (!ds) return sendJson(res, 404, { error: 'Server dataset not found' });
+
+      const folderKey = `server_ds:${ds.name}#${ds.files.length}`;
+      if (fs.existsSync(SESSIONS_ROOT)) {
+        for (const dirName of fs.readdirSync(SESSIONS_ROOT)) {
+          const metaPath = path.join(SESSIONS_ROOT, dirName, 'meta.json');
+          if (!fs.existsSync(metaPath)) continue;
+          try {
+            const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+            if (meta.folderKey === folderKey) {
+              const existingPaths = getSessionPaths(dirName);
+              if (existingPaths && getExistingIndices(existingPaths.input).length === ds.files.length) {
+                return sendJson(res, 200, {
+                  sessionId: dirName,
+                  folderName: ds.name,
+                  count: ds.files.length,
+                  names: ds.files,
+                  reused: true,
+                });
+              }
+            }
+          } catch {
+            // Ignore malformed meta
+          }
+        }
+      }
+
+      const id = `ps_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const paths = getSessionPaths(id);
+      fs.mkdirSync(paths.input, { recursive: true });
+      fs.mkdirSync(paths.output, { recursive: true });
+      linkDatasetToSession(ds, paths.input);
+      fs.writeFileSync(
+        path.join(paths.base, 'meta.json'),
+        JSON.stringify({ folderKey, total: ds.files.length, createdAt: Date.now() })
+      );
+      return sendJson(res, 201, {
+        sessionId: id,
+        folderName: ds.name,
+        count: ds.files.length,
+        names: ds.files,
+        reused: false,
+      });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message || 'Invalid request' });
+    }
+  }
+
   if (req.method === 'POST' && url.pathname === '/api/python/session') {
     let body = {};
     try {
@@ -444,6 +543,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const folderKey = body.folderKey ? String(body.folderKey).slice(0, 200) : '';
+    const folderName = body.folderName ? String(body.folderName).slice(0, 120) : '';
     const total = Number(body.total) || 0;
 
     if (folderKey && fs.existsSync(SESSIONS_ROOT)) {
@@ -474,6 +574,25 @@ const server = http.createServer(async (req, res) => {
     const paths = getSessionPaths(id);
     fs.mkdirSync(paths.input, { recursive: true });
     fs.mkdirSync(paths.output, { recursive: true });
+
+    // Auto-link matching local/Colab dataset folder in datasets/ so 0 bytes upload is needed
+    const matchedDs = folderName ? resolveServerDataset(folderName) : null;
+    if (matchedDs && (!total || matchedDs.files.length === total)) {
+      linkDatasetToSession(matchedDs, paths.input);
+      if (folderKey) {
+        fs.writeFileSync(
+          path.join(paths.base, 'meta.json'),
+          JSON.stringify({ folderKey, total: matchedDs.files.length, createdAt: Date.now() })
+        );
+      }
+      return sendJson(res, 200, {
+        sessionId: id,
+        existingIndices: getExistingIndices(paths.input),
+        reused: true,
+        serverMatched: true,
+      });
+    }
+
     if (folderKey) {
       fs.writeFileSync(
         path.join(paths.base, 'meta.json'),
@@ -633,6 +752,30 @@ const server = http.createServer(async (req, res) => {
     res.on('close', () => {
       clearInterval(heartbeat);
       if (!res.writableEnded && !child.killed) child.kill('SIGTERM');
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/python/input-preview') {
+    const paths = getSessionPaths(url.searchParams.get('sessionId'));
+    const idxPrefix = String(Number(url.searchParams.get('index')) || 0).padStart(6, '0') + '.';
+    if (!paths || !fs.existsSync(paths.input)) return sendJson(res, 404, { error: 'Invalid session' });
+    const match = fs.readdirSync(paths.input).find((f) => f.startsWith(idxPrefix));
+    if (!match) {
+      res.writeHead(404);
+      res.end('Not Found');
+      return;
+    }
+    const imgPath = path.join(paths.input, match);
+    const ext = path.extname(match).toLowerCase();
+    fs.readFile(imgPath, (err, data) => {
+      if (err) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'image/jpeg', 'Content-Length': data.length });
+      res.end(data);
     });
     return;
   }
