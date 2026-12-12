@@ -224,9 +224,9 @@ function getArmedBackendLabel() {
     return `CPU ${execMode} · Server OpenCV`;
   }
   if (state.engine === 'nvidia') {
-    return hasCuda ? 'GPU Parallel · Server CUDA' : 'CUDA Unavailable on Server';
+    return hasCuda ? 'GPU · Server CUDA' : 'CUDA Unavailable on Server';
   }
-  return hasIntegrated ? 'GPU Parallel · Server Integrated' : 'Integrated GPU Unavailable';
+  return hasIntegrated ? 'GPU · Server Integrated' : 'Integrated GPU Unavailable';
 }
 
 function updateHeaderTogglesUI() {
@@ -432,8 +432,11 @@ async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot, 
   if (state.cancelRequested) return null;
 
   const execLabel = isParallel ? 'Parallel' : 'Sequential';
+  const runLabel = activeMode === 'cpu'
+    ? `CPU · ${execLabel}`
+    : (activeMode === 'cuda' ? 'CUDA GPU' : 'Integrated GPU');
   $('progressFill').style.width = '0%';
-  $('progressText').textContent = `Running Python (${activeMode.toUpperCase()} · ${execLabel}): 0 / ${total}`;
+  $('progressText').textContent = `Running Python (${runLabel}): 0 / ${total}`;
 
   const opsList = Object.entries(opsSnapshot).filter(([, v]) => v).map(([k]) => k).join(',');
   const sizeArg = opsSnapshot.resize ? targetPresetSnapshot : 'original';
@@ -489,7 +492,7 @@ async function runPythonPipeline(activeMode, opsSnapshot, targetPresetSnapshot, 
         const tot = totalVal || total;
         const pct = Math.round((doneVal / tot) * 100);
         $('progressFill').style.width = `${pct}%`;
-        $('progressText').textContent = `Processing Python (${activeMode.toUpperCase()} · ${execLabel}): ${doneVal} / ${tot}`;
+        $('progressText').textContent = `Processing Python (${runLabel}): ${doneVal} / ${tot}`;
       } else if (statusText && lastDone === 0) {
         $('progressText').textContent = statusText;
       }
@@ -607,8 +610,8 @@ async function processFolder(runBoth = false) {
   const hasCuda = Boolean(state.systemInfo.cudaAvailable);
   const hasIntegrated = Boolean(state.systemInfo.integratedGpuAvailable);
   const execTypeLabel = runBoth
-    ? (cpuIsParallel ? 'CPU Par vs GPU Par' : 'CPU Seq vs GPU Par')
-    : (activeMode === 'gpu' ? 'Parallel' : cpuExecLabel);
+    ? (cpuIsParallel ? 'CPU Par vs GPU' : 'CPU Seq vs GPU')
+    : (activeMode === 'gpu' ? (activeEngine === 'nvidia' ? 'CUDA' : 'Integrated') : cpuExecLabel);
 
   if (!state.systemInfo.pythonReady) {
     alert('Python OpenCV backend was not detected on this server.');
@@ -649,7 +652,7 @@ async function processFolder(runBoth = false) {
   $('progressFill').style.width = '0%';
   $('resultsModePill').textContent = runBoth
     ? `Running ${execTypeLabel}...`
-    : `Running ${activeMode.toUpperCase()} (${execTypeLabel})...`;
+    : (activeMode === 'gpu' ? `Running GPU (${execTypeLabel})...` : `Running CPU (${execTypeLabel})...`);
   $('resultsModePill').className = 'count-pill orange';
 
   const makeServerHardwareSnapshot = () => ({
@@ -778,7 +781,7 @@ async function processFolder(runBoth = false) {
       ? (activeEngine === 'nvidia' ? 'NVIDIA CUDA' : 'Server Integrated GPU')
       : 'Server OpenCV CPU';
 
-    $('resultsModePill').textContent = `${engineLabel} · ${execTypeLabel}`;
+    $('resultsModePill').textContent = activeMode === 'gpu' ? engineLabel : `${engineLabel} · ${execTypeLabel}`;
     $('resultsModePill').className = 'count-pill green';
 
     $('metricTime').textContent = formatDuration(wallMs);
