@@ -720,7 +720,7 @@ function resetResultsUI() {
   $('outputNavBar').style.display = 'none';
   $('saveFolderBtn').disabled = true;
 
-  $('resultsModePill').textContent = 'Waiting';
+  $('resultsModePill').textContent = getArmedBackendLabel();
   $('resultsModePill').className = 'count-pill';
 
   $('metricTime').textContent = '--';
@@ -731,6 +731,16 @@ function resetResultsUI() {
   $('metricMode').textContent = 'Frames / sec';
   $('metricSpeedup').textContent = '--';
   $('metricCompareSub').textContent = 'Use Process Both';
+}
+
+function getArmedBackendLabel() {
+  const backend = state.engine === 'nvidia'
+    ? (state.device === 'gpu' ? 'NVIDIA CUDA' : 'OpenCV CPU')
+    : (state.device === 'gpu' ? 'Integrated WebGL2' : 'Browser CPU');
+  const execMode = state.device === 'gpu'
+    ? 'Parallel'
+    : (state.parallelMode === 'parallel' ? 'Parallel' : 'Sequential');
+  return `${state.device.toUpperCase()} ${execMode} · ${backend}`;
 }
 
 function updateHeaderTogglesUI() {
@@ -758,6 +768,11 @@ function updateHeaderTogglesUI() {
     cudaBtn.title = hasCuda
       ? `NVIDIA CUDA GPU (${state.systemInfo.cudaDeviceName || 'Server Python'})`
       : 'NVIDIA CUDA not detected on server';
+  }
+  const armed = getArmedBackendLabel();
+  if ($('processBtn')) $('processBtn').title = `Run ${armed}`;
+  if (!state.hasResults && !state.isProcessing && $('resultsModePill')) {
+    $('resultsModePill').textContent = armed;
   }
 }
 
@@ -1340,7 +1355,9 @@ async function processFolder(runBoth = false) {
       $('metricFps').textContent = `${gpuFps.toFixed(1)} FPS`;
       $('metricMode').textContent = `CPU ${cpuFps.toFixed(1)} FPS`;
       $('metricSpeedup').textContent = `${speedup.toFixed(2)}×`;
-      $('metricCompareSub').textContent = `Wall ${wallSpeedup.toFixed(2)}× · ${fasterPct}% faster`;
+      $('metricCompareSub').textContent = speedup >= 1
+        ? `Wall ${wallSpeedup.toFixed(2)}× · ${fasterPct}% faster`
+        : `Wall ${wallSpeedup.toFixed(2)}× · ${(1 / speedup).toFixed(2)}× CPU edge`;
 
       const initialIdx = state.inputIndex < count ? state.inputIndex : 0;
       await showResultPreview(initialIdx);
@@ -1985,7 +2002,12 @@ function drawComparisonChart(run) {
 
   if (run.isCompare) {
     $('comparisonChartTitle').textContent = 'CPU vs GPU Breakdown';
-    $('comparisonChartSub').textContent = `${run.folderName} · ${run.execType} · ${run.speedup ? `${run.speedup.toFixed(2)}× faster on GPU` : 'Side-by-side comparison'}`;
+    const speedSummary = run.speedup
+      ? (run.speedup >= 1
+        ? `${run.speedup.toFixed(2)}× faster on GPU`
+        : `${(1 / run.speedup).toFixed(2)}× faster on CPU (I/O-bound)`)
+      : 'Side-by-side comparison';
+    $('comparisonChartSub').textContent = `${run.folderName} · ${run.execType} · ${speedSummary}`;
     $('comparisonLegend').innerHTML = `
       <span class="chart-legend-item"><span class="chart-swatch" style="background:${theme.cpu};"></span>CPU</span>
       <span class="chart-legend-item"><span class="chart-swatch" style="background:${theme.gpu};"></span>GPU</span>
@@ -2187,7 +2209,7 @@ function drawComparisonChart(run) {
       ctx.font = `${isSelected ? '700' : '500'} 10px "JetBrains Mono", monospace`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'bottom';
-      ctx.fillText(`${r.speedup ? `${r.speedup.toFixed(1)}×` : `${r.gpuMsPerImg.toFixed(1)}`}`, slotCenter, topY - 4);
+      ctx.fillText(`${r.gpuMsPerImg.toFixed(1)}`, slotCenter, topY - 4);
 
       bars.push({
         x: xCpu,
@@ -2469,7 +2491,8 @@ function renderSelectedHistoryDetails() {
     const wallSpeedupVal = run.wallSpeedup || (run.cpuWallMs / Math.max(0.001, run.gpuWallMs));
     const gpuOverheadMs = Math.max(0, run.gpuWallMs - run.gpuTotalMs);
     const fasterPct = run.cpuTotalMs > 0 ? ((1 - run.gpuTotalMs / run.cpuTotalMs) * 100).toFixed(1) : '0.0';
-    const effSub = raw.cudaSmEfficiency ? `SM ${(raw.cudaSmEfficiency * 100).toFixed(1)}%` : `${fasterPct}% faster`;
+    const gainText = speedupVal >= 1 ? `${fasterPct}% faster` : `CPU ${(1 / speedupVal).toFixed(2)}×`;
+    const effSub = raw.cudaSmEfficiency ? `SM ${(raw.cudaSmEfficiency * 100).toFixed(1)}%` : gainText;
     metricsEl.innerHTML = `
       <div class="hm-item">
         <div class="hm-k">Workload</div>

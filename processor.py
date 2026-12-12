@@ -85,6 +85,12 @@ def process_cpu_opencv(img_paths, out_dir, ops, target_wh, parallel=True):
     if cv2 is None or np is None:
         raise RuntimeError("OpenCV (cv2) and NumPy are required for Python CPU mode.")
 
+    # Force strict CPU execution (disable OpenCV OpenCL GPU offload)
+    try:
+        cv2.ocl.setUseOpenCL(False)
+    except Exception:
+        pass
+
     gauss_5x5 = (
         np.array(
             [
@@ -169,6 +175,51 @@ def process_cpu_opencv(img_paths, out_dir, ops, target_wh, parallel=True):
     )
 
 
+def _run_cuda_batch(rgb_list, target_hw, ops, device, gauss_5x5, sobel_x, sobel_y):
+    if target_hw is not None:
+        shapes = {(im.shape[0], im.shape[1]) for im in rgb_list}
+        if len(shapes) == 1:
+            stacked = np.ascontiguousarray(np.stack(rgb_list, axis=0))
+            t = torch.from_numpy(stacked).to(device, non_blocking=True).permute(0, 3, 1, 2).float() / 255.0
+            batch = F.interpolate(t, size=target_hw, mode="bilinear", align_corners=False)
+        else:
+            tensors = [
+                F.interpolate(
+                    torch.from_numpy(im).to(device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float() / 255.0,
+                    size=target_hw,
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                for im in rgb_list
+            ]
+            batch = torch.cat(tensors, dim=0)
+    else:
+        stacked = np.ascontiguousarray(np.stack(rgb_list, axis=0))
+        batch = torch.from_numpy(stacked).to(device, non_blocking=True).permute(0, 3, 1, 2).float() / 255.0
+
+    cur = batch
+    if "grayscale" in ops:
+        cur = 0.299 * cur[:, 0:1] + 0.587 * cur[:, 1:2] + 0.114 * cur[:, 2:3]
+
+    if "gaussian" in ops:
+        c = cur.shape[1]
+        kernel = gauss_5x5.repeat(c, 1, 1, 1)
+        cur = F.conv2d(F.pad(cur, (2, 2, 2, 2), mode="replicate"), kernel, groups=c)
+
+    if "sobel" in ops:
+        gray = (
+            0.299 * cur[:, 0:1] + 0.587 * cur[:, 1:2] + 0.114 * cur[:, 2:3]
+            if cur.shape[1] == 3
+            else cur
+        )
+        padded = F.pad(gray, (1, 1, 1, 1), mode="replicate")
+        gx = F.conv2d(padded, sobel_x)
+        gy = F.conv2d(padded, sobel_y)
+        cur = torch.clamp(torch.sqrt(gx * gx + gy * gy + 1e-6), 0.0, 1.0)
+
+    return (torch.clamp(cur, 0.0, 1.0) * 255.0).byte().cpu().numpy()
+
+
 def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
     if torch is None or not torch.cuda.is_available():
         raise RuntimeError("No NVIDIA CUDA GPU detected by PyTorch on this system.")
@@ -209,17 +260,21 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
         device=device,
     ).view(1, 1, 3, 3)
 
-    # Warmup CUDA kernels so initialization does not skew measurement
+    # Full-pipeline CUDA warmup (H2D transfer, interpolation, 3ch/1ch conv2d, sqrt, D2H readback)
+    # so image #1 never pays driver/allocator cold-start latency inside the timed loop
     with torch.inference_mode():
-        dummy = torch.zeros((1, 3, 64, 64), dtype=torch.float32, device=device)
-        _ = F.conv2d(dummy[:, 0:1], gauss_5x5, padding=2)
+        warm_np = [np.zeros((128, 128, 3), dtype=np.uint8)]
+        _ = _run_cuda_batch(warm_np, (128, 128), {"resize", "grayscale", "gaussian", "sobel"}, device, gauss_5x5, sobel_x, sobel_y)
+        _ = _run_cuda_batch(warm_np, None, {"gaussian", "sobel"}, device, gauss_5x5, sobel_x, sobel_y)
         torch.cuda.synchronize()
 
-    # Sequential processes 1 image at a time; Parallel batches 4 images across CUDA SMs
-    batch_size = 4 if (parallel and target_wh is not None and "resize" in ops) else 1
+    chunk_cap = 16 if parallel else 1
+    resize_active = target_wh is not None and "resize" in ops
+    target_hw = (target_wh[1], target_wh[0]) if resize_active else None
     total = len(img_paths)
     total_compute_s = 0.0
     per_image_ms = []
+    max_batch_used = 1
 
     print(
         json.dumps({"type": "progress", "done": 0, "total": total}),
@@ -227,80 +282,69 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
     )
 
     with torch.inference_mode():
-        for start in range(0, total, batch_size):
-            chunk_paths = img_paths[start : start + batch_size]
-            rgb_list = []
-            valid_indices = []
-
+        for start in range(0, total, chunk_cap):
+            chunk_paths = img_paths[start : start + chunk_cap]
+            loaded = []
             for offset, p in enumerate(chunk_paths):
                 bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
                 if bgr is not None:
-                    rgb_list.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-                    valid_indices.append(start + offset)
+                    loaded.append((start + offset, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
 
-            if not rgb_list:
+            if not loaded:
                 done_count = min(total, start + len(chunk_paths))
                 print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
                 continue
 
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-
-            if target_wh is not None and "resize" in ops:
-                target_hw = (target_wh[1], target_wh[0])
-                tensors = [
-                    F.interpolate(
-                        torch.from_numpy(im).to(device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float() / 255.0,
-                        size=target_hw,
-                        mode="bilinear",
-                        align_corners=False,
-                    )
-                    for im in rgb_list
-                ]
-                batch = torch.cat(tensors, dim=0)
+            # When Resize is active, all frames resize to target_hw and batch cleanly together.
+            # On Original resolution, group contiguous frames sharing identical (H, W) into batches.
+            sub_batches = []
+            if target_hw is not None or not parallel:
+                sub_batches = [loaded] if target_hw is not None else [[item] for item in loaded]
             else:
-                batch = torch.from_numpy(rgb_list[0]).to(device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+                cur_group = [loaded[0]]
+                cur_shape = loaded[0][1].shape[:2]
+                for item in loaded[1:]:
+                    if item[1].shape[:2] == cur_shape:
+                        cur_group.append(item)
+                    else:
+                        sub_batches.append(cur_group)
+                        cur_group = [item]
+                        cur_shape = item[1].shape[:2]
+                sub_batches.append(cur_group)
 
-            cur = batch
-            if "grayscale" in ops:
-                cur = 0.299 * cur[:, 0:1] + 0.587 * cur[:, 1:2] + 0.114 * cur[:, 2:3]
+            for group in sub_batches:
+                valid_indices = [it[0] for it in group]
+                rgb_list = [it[1] for it in group]
+                if len(rgb_list) > max_batch_used:
+                    max_batch_used = len(rgb_list)
 
-            if "gaussian" in ops:
-                c = cur.shape[1]
-                kernel = gauss_5x5.repeat(c, 1, 1, 1)
-                cur = F.conv2d(F.pad(cur, (2, 2, 2, 2), mode="replicate"), kernel, groups=c)
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                out_u8 = _run_cuda_batch(rgb_list, target_hw, ops, device, gauss_5x5, sobel_x, sobel_y)
+                torch.cuda.synchronize()
+                dt_s = time.perf_counter() - t0
 
-            if "sobel" in ops:
-                gray = (
-                    0.299 * cur[:, 0:1] + 0.587 * cur[:, 1:2] + 0.114 * cur[:, 2:3]
-                    if cur.shape[1] == 3
-                    else cur
-                )
-                padded = F.pad(gray, (1, 1, 1, 1), mode="replicate")
-                gx = F.conv2d(padded, sobel_x)
-                gy = F.conv2d(padded, sobel_y)
-                cur = torch.clamp(torch.sqrt(gx * gx + gy * gy + 1e-6), 0.0, 1.0)
+                total_compute_s += dt_s
+                per_item_ms = round((dt_s * 1000.0) / max(1, len(rgb_list)), 3)
+                per_image_ms.extend([per_item_ms] * len(rgb_list))
 
-            out_u8 = (torch.clamp(cur, 0.0, 1.0) * 255.0).byte().cpu().numpy()
-            torch.cuda.synchronize()
-            dt_s = time.perf_counter() - t0
-            total_compute_s += dt_s
-            per_item_ms = round((dt_s * 1000.0) / max(1, len(rgb_list)), 3)
-            per_image_ms.extend([per_item_ms] * len(rgb_list))
-
-            for b_idx, out_idx in enumerate(valid_indices):
-                arr = out_u8[b_idx]
-                if arr.shape[0] == 1:
-                    img_out = arr[0]
-                else:
-                    img_out = cv2.cvtColor(np.transpose(arr, (1, 2, 0)), cv2.COLOR_RGB2BGR)
-                cv2.imwrite(str(out_dir / f"{out_idx:06d}.png"), img_out)
+                for b_idx, out_idx in enumerate(valid_indices):
+                    arr = out_u8[b_idx]
+                    if arr.shape[0] == 1:
+                        img_out = arr[0]
+                    else:
+                        img_out = cv2.cvtColor(np.transpose(arr, (1, 2, 0)), cv2.COLOR_RGB2BGR)
+                    cv2.imwrite(str(out_dir / f"{out_idx:06d}.png"), img_out)
 
             done_count = min(total, start + len(chunk_paths))
             print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
 
-    mode_label = f"{gpu_name} (Batched Parallel)" if parallel else f"{gpu_name} (1-Image Sequential)"
-    return total_compute_s * 1000.0, mode_label, per_image_ms, {"cudaSms": cuda_sms, "batchSize": batch_size}
+    mode_label = (
+        f"{gpu_name} (Batched ×{max_batch_used})"
+        if max_batch_used > 1
+        else f"{gpu_name} (1-Image CUDA)"
+    )
+    return total_compute_s * 1000.0, mode_label, per_image_ms, {"cudaSms": cuda_sms, "batchSize": max_batch_used}
 
 
 def compute_series_stats(values):
