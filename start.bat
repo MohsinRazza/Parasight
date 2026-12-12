@@ -5,6 +5,7 @@ title Parasight - Parallel GPU Image Processing (CS-424)
 set "REPO_URL=https://github.com/MohsinRazza/Parasight.git"
 set "REPO_DIR=Parasight"
 set "PORT=3000"
+set "READY_FILE=.parasight_ready_v2"
 set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
 
@@ -70,12 +71,17 @@ if errorlevel 1 (
     exit /b 1
 )
 
+:: Allow forcing re-setup via: start.bat --repair
+if /I "%~1"=="--repair" (
+    if exist "%APP_DIR%\%READY_FILE%" del /f /q "%APP_DIR%\%READY_FILE%" >nul 2>nul
+)
+
 :: ---------------------------------------------------------
 :: 2. Skip setup on subsequent launches once already ready
 :: ---------------------------------------------------------
-if exist "%APP_DIR%\.parasight_ready" goto :START_SERVER
+if exist "%APP_DIR%\%READY_FILE%" goto :START_SERVER
 
-echo [2/3] First-time setup detected. Checking dependencies...
+echo [2/3] Setting up / verifying dependencies...
 
 where npm >nul 2>nul
 if not errorlevel 1 (
@@ -95,7 +101,7 @@ if defined PY_EXE goto :SETUP_PYTHON
 
 echo [INFO] Python 3 was not detected on this PC.
 echo        Browser Integrated GPU (WebGL2) and Multi-Core CPU Web Workers work without Python.
-echo        Install Python 3 only if this PC has an NVIDIA CUDA GPU.
+echo        Install Python 3.10-3.12 (from python.org) to enable NVIDIA CUDA.
 goto :MARK_READY
 
 :SETUP_PYTHON
@@ -123,10 +129,30 @@ if errorlevel 1 (
     exit /b 1
 )
 
-:: Install PyTorch CUDA only if an NVIDIA GPU is present on this Windows machine
-nvidia-smi >nul 2>nul
-if errorlevel 1 (
-    echo [INFO] No NVIDIA GPU detected; skipping PyTorch CUDA install.
+:: Locate nvidia-smi across PATH, System32, and Program Files
+set "NVIDIA_SMI="
+where nvidia-smi >nul 2>nul
+if not errorlevel 1 (
+    for /f "delims=" %%N in ('where nvidia-smi 2^>nul') do (
+        if not defined NVIDIA_SMI set "NVIDIA_SMI=%%N"
+    )
+)
+if not defined NVIDIA_SMI if exist "%SystemRoot%\System32\nvidia-smi.exe" set "NVIDIA_SMI=%SystemRoot%\System32\nvidia-smi.exe"
+if not defined NVIDIA_SMI if exist "%ProgramFiles%\NVIDIA Corporation\NVSMI\nvidia-smi.exe" set "NVIDIA_SMI=%ProgramFiles%\NVIDIA Corporation\NVSMI\nvidia-smi.exe"
+
+set "HAS_NVIDIA="
+if defined NVIDIA_SMI (
+    "%NVIDIA_SMI%" >nul 2>nul
+    if not errorlevel 1 set "HAS_NVIDIA=1"
+)
+if not defined HAS_NVIDIA (
+    for /f "delims=" %%G in ('powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1 -ExpandProperty Name" 2^>nul') do (
+        if not "%%G"=="" set "HAS_NVIDIA=1"
+    )
+)
+
+if not defined HAS_NVIDIA (
+    echo [INFO] No NVIDIA GPU detected on this PC; skipping PyTorch CUDA install.
     echo        Parasight will run on Local Integrated GPU (WebGL2) and CPU.
     goto :MARK_READY
 )
@@ -135,21 +161,40 @@ echo [2/3] NVIDIA GPU detected! Checking PyTorch CUDA support...
 "%VENV_PY%" -c "import torch; assert torch.cuda.is_available()" >nul 2>nul
 if not errorlevel 1 (
     echo [OK] PyTorch CUDA is already ready.
-    goto :MARK_READY
+    goto :PRINT_CUDA_DEVICE
 )
 
-echo [2/3] Installing PyTorch with CUDA support (this may take a few minutes)...
-"%VENV_PY%" -m pip install torch --index-url https://download.pytorch.org/whl/cu124
-if errorlevel 1 (
-    echo.
-    echo [WARN] Could not install CUDA PyTorch automatically.
-    echo        Integrated GPU (WebGL2) and OpenCV CPU will still work.
-    echo        You can retry later with:
-    echo        "%VENV_PY%" -m pip install torch --index-url https://download.pytorch.org/whl/cu124
+:: Try cu124 first, then fall back to cu121 and cu118 for older NVIDIA drivers / 2GB GPUs
+for %%W in (cu124 cu121 cu118) do (
+    echo [2/3] Trying PyTorch CUDA wheel [%%W]...
+    "%VENV_PY%" -m pip install --upgrade --force-reinstall torch --index-url https://download.pytorch.org/whl/%%W
+    if not errorlevel 1 (
+        "%VENV_PY%" -c "import torch; assert torch.cuda.is_available()" >nul 2>nul
+        if not errorlevel 1 (
+            echo [OK] PyTorch CUDA [%%W] verified!
+            goto :PRINT_CUDA_DEVICE
+        )
+    )
 )
+
+echo.
+echo [WARN] An NVIDIA GPU was found, but PyTorch CUDA could not initialize it.
+if defined NVIDIA_SMI "%NVIDIA_SMI%" --query-gpu=name,driver_version,memory.total --format=csv,noheader
+"%VENV_PY%" -c "import torch; print('       torch:', torch.__version__, 'cuda_built:', torch.version.cuda, 'available:', torch.cuda.is_available())" 2>nul
+echo        Possible causes:
+echo          1. NVIDIA driver is too old for CUDA 11.8/12.x (update NVIDIA drivers).
+echo          2. Card uses legacy Kepler architecture ^(e.g. GT 710/730, Compute Capability ^< 5.0^),
+echo             which modern PyTorch 2.x dropped.
+echo        Integrated GPU (WebGL2) and OpenCV CPU will continue to work normally.
+echo.
+goto :MARK_READY
+
+:PRINT_CUDA_DEVICE
+"%VENV_PY%" -c "import torch; print('       CUDA GPU:', torch.cuda.get_device_name(0), '| PyTorch', torch.__version__)" 2>nul
 
 :MARK_READY
-echo setup_complete> "%APP_DIR%\.parasight_ready"
+if exist "%APP_DIR%\.parasight_ready" del /f /q "%APP_DIR%\.parasight_ready" >nul 2>nul
+echo setup_complete> "%APP_DIR%\%READY_FILE%"
 echo [OK] Setup complete!
 
 :: ---------------------------------------------------------

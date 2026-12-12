@@ -28,7 +28,7 @@ function probeOneBinary(bin) {
       resolve(null);
       return;
     }
-    execFile(bin, [path.join(__dirname, 'processor.py'), '--probe'], { encoding: 'utf8', timeout: 20000 }, (err, stdout) => {
+    execFile(bin, [path.join(__dirname, 'processor.py'), '--probe'], { encoding: 'utf8', timeout: 45000 }, (err, stdout) => {
       if (err) {
         resolve(null);
         return;
@@ -53,10 +53,19 @@ async function detectPythonBinary() {
     'python',
   ].filter(Boolean);
 
+  let bestFallback = null;
   for (const bin of candidates) {
     const found = await probeOneBinary(bin);
-    if (found) return found;
+    if (!found) continue;
+    if (found.probe && found.probe.cudaAvailable) return found;
+    if (!bestFallback && found.probe && (found.probe.cv2 || found.probe.torch)) {
+      bestFallback = found;
+    } else if (!bestFallback) {
+      bestFallback = found;
+    }
   }
+  if (bestFallback) return bestFallback;
+
   return {
     bin: null,
     probe: {
