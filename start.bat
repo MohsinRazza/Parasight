@@ -5,7 +5,7 @@ title Parasight - Parallel GPU Image Processing (CS-424)
 set "REPO_URL=https://github.com/MohsinRazza/Parasight.git"
 set "REPO_DIR=Parasight"
 set "PORT=3000"
-set "READY_FILE=.parasight_ready_v2"
+set "READY_FILE=.parasight_ready_v3"
 set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
 
@@ -117,12 +117,12 @@ if not exist "%APP_DIR%\.venv\Scripts\python.exe" (
 set "VENV_PY=%APP_DIR%\.venv\Scripts\python.exe"
 
 :INSTALL_PY_PKGS
-echo [2/3] Installing OpenCV and NumPy...
+echo [2/3] Installing OpenCV, NumPy, and ModernGL (Server GPU)...
 "%VENV_PY%" -m pip install --upgrade pip >nul 2>nul
-"%VENV_PY%" -m pip install opencv-python numpy
+"%VENV_PY%" -m pip install opencv-python numpy moderngl
 if errorlevel 1 (
     echo.
-    echo [ERROR] Failed to install OpenCV/NumPy via pip.
+    echo [ERROR] Failed to install Python dependencies via pip.
     echo Check your internet connection or Python installation and re-run start.bat.
     echo.
     pause

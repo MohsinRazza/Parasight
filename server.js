@@ -62,7 +62,9 @@ async function detectPythonBinary() {
     const found = await probeOneBinary(bin);
     if (!found) continue;
     if (found.probe && found.probe.cudaAvailable) return found;
-    if (!bestFallback && found.probe && (found.probe.cv2 || found.probe.torch)) {
+    if (found.probe && found.probe.integratedGpuAvailable && (!bestFallback || !bestFallback.probe?.integratedGpuAvailable)) {
+      bestFallback = found;
+    } else if (!bestFallback && found.probe && (found.probe.cv2 || found.probe.torch)) {
       bestFallback = found;
     } else if (!bestFallback) {
       bestFallback = found;
@@ -76,9 +78,12 @@ async function detectPythonBinary() {
       python: null,
       cv2: false,
       torch: false,
+      moderngl: false,
       cudaAvailable: false,
       cudaDeviceName: null,
       cudaSms: 0,
+      integratedGpuAvailable: false,
+      integratedDeviceName: null,
     },
   };
 }
@@ -695,7 +700,8 @@ const server = http.createServer(async (req, res) => {
     fs.rmSync(paths.output, { recursive: true, force: true });
     fs.mkdirSync(paths.output, { recursive: true });
 
-    const mode = url.searchParams.get('mode') === 'gpu' ? 'gpu' : 'cpu';
+    const rawMode = url.searchParams.get('mode') || 'cpu';
+    const mode = rawMode === 'integrated' ? 'integrated' : (rawMode === 'cuda' || rawMode === 'gpu' ? 'cuda' : 'cpu');
     const ops = url.searchParams.get('ops') || 'resize,grayscale,gaussian,sobel';
     const size = url.searchParams.get('size') || '1920x1080';
     const parallel = url.searchParams.get('parallel') === '0' ? '0' : '1';

@@ -23,7 +23,45 @@ except ImportError:
     torch = None
     F = None
 
+try:
+    import moderngl
+except ImportError:
+    moderngl = None
+
 VALID_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+_SW_RASTER_KEYS = ("llvmpipe", "softpipe", "swiftshader", "microsoft basic", "gdi generic", "chromium")
+_CLOUD_CUDA_KEYS = ("tesla", "a100", "v100", "l4", "p100", "h100", "t4")
+
+
+def _create_integrated_gl_context(cuda_available=False):
+    if moderngl is None:
+        return None, None
+    # Google Colab / cloud GPU containers have no Integrated GPU
+    if os.path.exists("/content"):
+        return None, None
+    ctx = None
+    try:
+        if sys.platform.startswith("linux"):
+            ctx = moderngl.create_standalone_context(backend="egl")
+        else:
+            ctx = moderngl.create_standalone_context()
+        renderer = str(ctx.info.get("GL_RENDERER") or "").strip()
+        renderer_l = renderer.lower()
+        if not renderer or any(k in renderer_l for k in _SW_RASTER_KEYS):
+            ctx.release()
+            return None, None
+        if cuda_available and any(k in renderer_l for k in _CLOUD_CUDA_KEYS):
+            ctx.release()
+            return None, None
+        return ctx, renderer
+    except Exception:
+        if ctx is not None:
+            try:
+                ctx.release()
+            except Exception:
+                pass
+        return None, None
 
 
 def probe_environment():
@@ -34,6 +72,12 @@ def probe_environment():
         if cuda_available
         else 0
     )
+    gl_ctx, gl_name = _create_integrated_gl_context(cuda_available=cuda_available)
+    if gl_ctx is not None:
+        try:
+            gl_ctx.release()
+        except Exception:
+            pass
     return {
         "python": sys.executable,
         "cv2": cv2 is not None,
@@ -41,9 +85,12 @@ def probe_environment():
         "numpy": np is not None,
         "torch": torch is not None,
         "torchVersion": torch.__version__ if torch is not None else None,
+        "moderngl": moderngl is not None,
         "cudaAvailable": cuda_available,
         "cudaDeviceName": cuda_name,
         "cudaSms": cuda_sms,
+        "integratedGpuAvailable": bool(gl_name),
+        "integratedDeviceName": gl_name,
     }
 
 
@@ -363,6 +410,253 @@ def process_gpu_cuda(img_paths, out_dir, ops, target_wh, parallel=True):
     return total_compute_s * 1000.0, mode_label, per_image_ms, {"cudaSms": cuda_sms, "batchSize": max_batch_used}
 
 
+_GL_VERT_SRC = """
+#version 330
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+    v_uv = a_pos * 0.5 + 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"""
+
+_GL_RESIZE_FRAG = """
+#version 330
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 outColor;
+void main() {
+    outColor = vec4(texture(u_tex, v_uv).rgb, 1.0);
+}
+"""
+
+_GL_GRAYSCALE_FRAG = """
+#version 330
+uniform sampler2D u_tex;
+out vec4 outColor;
+void main() {
+    vec3 c = texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0).rgb;
+    float lum = dot(c, vec3(0.299, 0.587, 0.114));
+    outColor = vec4(lum, lum, lum, 1.0);
+}
+"""
+
+_GL_GAUSSIAN_FRAG = """
+#version 330
+uniform sampler2D u_tex;
+uniform ivec2 u_size;
+out vec4 outColor;
+const float K[25] = float[25](
+    1.0,  4.0,  6.0,  4.0, 1.0,
+    4.0, 16.0, 24.0, 16.0, 4.0,
+    6.0, 24.0, 36.0, 24.0, 6.0,
+    4.0, 16.0, 24.0, 16.0, 4.0,
+    1.0,  4.0,  6.0,  4.0, 1.0
+);
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    ivec2 maxIdx = u_size - 1;
+    vec3 sum = vec3(0.0);
+    int idx = 0;
+    for (int ky = -2; ky <= 2; ky++) {
+        for (int kx = -2; kx <= 2; kx++) {
+            ivec2 coord = clamp(p + ivec2(kx, ky), ivec2(0), maxIdx);
+            sum += texelFetch(u_tex, coord, 0).rgb * (K[idx++] / 256.0);
+        }
+    }
+    outColor = vec4(sum, 1.0);
+}
+"""
+
+_GL_SOBEL_FRAG = """
+#version 330
+uniform sampler2D u_tex;
+uniform ivec2 u_size;
+out vec4 outColor;
+float lumAt(ivec2 coord) {
+    vec3 c = texelFetch(u_tex, coord, 0).rgb;
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    ivec2 maxIdx = u_size - 1;
+    float tl = lumAt(clamp(p + ivec2(-1, -1), ivec2(0), maxIdx));
+    float tc = lumAt(clamp(p + ivec2( 0, -1), ivec2(0), maxIdx));
+    float tr = lumAt(clamp(p + ivec2( 1, -1), ivec2(0), maxIdx));
+    float ml = lumAt(clamp(p + ivec2(-1,  0), ivec2(0), maxIdx));
+    float mr = lumAt(clamp(p + ivec2( 1,  0), ivec2(0), maxIdx));
+    float bl = lumAt(clamp(p + ivec2(-1,  1), ivec2(0), maxIdx));
+    float bc = lumAt(clamp(p + ivec2( 0,  1), ivec2(0), maxIdx));
+    float br = lumAt(clamp(p + ivec2( 1,  1), ivec2(0), maxIdx));
+    float gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br;
+    float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
+    float mag = clamp(sqrt(gx * gx + gy * gy), 0.0, 1.0);
+    outColor = vec4(mag, mag, mag, 1.0);
+}
+"""
+
+
+def process_gpu_integrated(img_paths, out_dir, ops, target_wh):
+    if cv2 is None or np is None:
+        raise RuntimeError("OpenCV (cv2) and NumPy are required.")
+
+    cuda_available = bool(torch is not None and torch.cuda.is_available())
+    ctx, gpu_name = _create_integrated_gl_context(cuda_available=cuda_available)
+    if ctx is None:
+        raise RuntimeError("No server Integrated OpenGL GPU detected (headless or software renderer).")
+
+    print(
+        json.dumps({"type": "status", "message": f"Initializing Server Integrated GPU ({gpu_name})..."}),
+        flush=True,
+    )
+
+    try:
+        vbo = ctx.buffer(np.array([-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0], dtype="f4").tobytes())
+        progs = {
+            "resize": ctx.program(vertex_shader=_GL_VERT_SRC, fragment_shader=_GL_RESIZE_FRAG),
+            "grayscale": ctx.program(vertex_shader=_GL_VERT_SRC, fragment_shader=_GL_GRAYSCALE_FRAG),
+            "gaussian": ctx.program(vertex_shader=_GL_VERT_SRC, fragment_shader=_GL_GAUSSIAN_FRAG),
+            "sobel": ctx.program(vertex_shader=_GL_VERT_SRC, fragment_shader=_GL_SOBEL_FRAG),
+        }
+        vaos = {name: ctx.simple_vertex_array(prog, vbo, "a_pos") for name, prog in progs.items()}
+
+        src_cache = {"size": (0, 0), "tex": None}
+        fbo_cache = {"size": (0, 0), "ping": None, "pong": None}
+
+        def _make_target(w, h):
+            tex = ctx.texture((w, h), 4)
+            tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            tex.repeat_x = False
+            tex.repeat_y = False
+            fbo = ctx.framebuffer(color_attachments=[tex])
+            return {"tex": tex, "fbo": fbo}
+
+        def _ensure_src(w, h):
+            if src_cache["size"] == (w, h) and src_cache["tex"] is not None:
+                return src_cache["tex"]
+            if src_cache["tex"] is not None:
+                src_cache["tex"].release()
+            tex = ctx.texture((w, h), 3)
+            tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            tex.repeat_x = False
+            tex.repeat_y = False
+            src_cache["tex"] = tex
+            src_cache["size"] = (w, h)
+            return tex
+
+        def _ensure_targets(w, h):
+            if fbo_cache["size"] == (w, h) and fbo_cache["ping"] is not None:
+                return fbo_cache["ping"], fbo_cache["pong"]
+            for key in ("ping", "pong"):
+                if fbo_cache[key] is not None:
+                    fbo_cache[key]["fbo"].release()
+                    fbo_cache[key]["tex"].release()
+            fbo_cache["ping"] = _make_target(w, h)
+            fbo_cache["pong"] = _make_target(w, h)
+            fbo_cache["size"] = (w, h)
+            return fbo_cache["ping"], fbo_cache["pong"]
+
+        def _draw(name, in_tex, dst_fbo, w, h):
+            prog = progs[name]
+            dst_fbo.use()
+            ctx.viewport = (0, 0, w, h)
+            in_tex.use(0)
+            prog["u_tex"].value = 0
+            if "u_size" in prog:
+                prog["u_size"].value = (w, h)
+            vaos[name].render(moderngl.TRIANGLE_STRIP)
+
+        # Warm up GL shaders & FBO pipeline before timed loop
+        warm_tex = _ensure_src(128, 128)
+        warm_tex.write(np.zeros((128, 128, 3), dtype=np.uint8).tobytes(), alignment=1)
+        p_a, p_b = _ensure_targets(128, 128)
+        _draw("resize", warm_tex, p_a["fbo"], 128, 128)
+        _draw("grayscale", p_a["tex"], p_b["fbo"], 128, 128)
+        _draw("gaussian", p_b["tex"], p_a["fbo"], 128, 128)
+        _draw("sobel", p_a["tex"], p_b["fbo"], 128, 128)
+        ctx.finish()
+
+        total = len(img_paths)
+        total_compute_s = 0.0
+        per_image_ms = []
+        chunk_cap = 16
+        png_flags = [int(cv2.IMWRITE_PNG_COMPRESSION), 1]
+        io_workers = min(4, max(2, os.cpu_count() or 2))
+
+        def _read_rgb(item):
+            idx_val, p = item
+            bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if bgr is None:
+                return None
+            return (idx_val, np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
+
+        def _write_outputs(items):
+            for out_idx, rgb_out in items:
+                cv2.imwrite(str(out_dir / f"{out_idx:06d}.png"), cv2.cvtColor(rgb_out, cv2.COLOR_RGB2BGR), png_flags)
+
+        print(json.dumps({"type": "progress", "done": 0, "total": total}), flush=True)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=io_workers) as io_pool:
+            pending_writes = []
+            for start in range(0, total, chunk_cap):
+                chunk_paths = img_paths[start : start + chunk_cap]
+                raw_loaded = list(io_pool.map(_read_rgb, [(start + offset, p) for offset, p in enumerate(chunk_paths)]))
+                loaded = [it for it in raw_loaded if it is not None]
+
+                chunk_out = []
+                for out_idx, rgb in loaded:
+                    src_h, src_w = rgb.shape[:2]
+                    if target_wh is not None and "resize" in ops:
+                        dst_w, dst_h = target_wh
+                    else:
+                        dst_w, dst_h = src_w, src_h
+
+                    ctx.finish()
+                    t0 = time.perf_counter()
+                    src_tex = _ensure_src(src_w, src_h)
+                    ping, pong = _ensure_targets(dst_w, dst_h)
+                    src_tex.write(rgb.tobytes(), alignment=1)
+
+                    _draw("resize", src_tex, ping["fbo"], dst_w, dst_h)
+                    active_read, next_write = ping, pong
+                    if "grayscale" in ops:
+                        _draw("grayscale", active_read["tex"], next_write["fbo"], dst_w, dst_h)
+                        active_read, next_write = next_write, active_read
+                    if "gaussian" in ops:
+                        _draw("gaussian", active_read["tex"], next_write["fbo"], dst_w, dst_h)
+                        active_read, next_write = next_write, active_read
+                    if "sobel" in ops:
+                        _draw("sobel", active_read["tex"], next_write["fbo"], dst_w, dst_h)
+                        active_read, next_write = next_write, active_read
+
+                    ctx.finish()
+                    raw_out = active_read["fbo"].read(components=3, alignment=1)
+                    dt_s = time.perf_counter() - t0
+
+                    total_compute_s += dt_s
+                    per_image_ms.append(round(dt_s * 1000.0, 3))
+                    out_arr = np.frombuffer(raw_out, dtype=np.uint8).reshape(dst_h, dst_w, 3)
+                    chunk_out.append((out_idx, out_arr))
+
+                if chunk_out:
+                    while len(pending_writes) >= 4:
+                        pending_writes.pop(0).result()
+                    pending_writes.append(io_pool.submit(_write_outputs, chunk_out))
+
+                done_count = min(total, start + len(chunk_paths))
+                print(json.dumps({"type": "progress", "done": done_count, "total": total}), flush=True)
+
+            for fut in pending_writes:
+                fut.result()
+
+        return total_compute_s * 1000.0, f"{gpu_name} (Server OpenGL GPU)", per_image_ms, {"batchSize": 1}
+    finally:
+        try:
+            ctx.release()
+        except Exception:
+            pass
+
+
 def compute_series_stats(values):
     if not values:
         return None
@@ -399,7 +693,7 @@ def main():
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--input-dir", type=str)
     parser.add_argument("--output-dir", type=str)
-    parser.add_argument("--mode", choices=["cpu", "gpu"], default="cpu")
+    parser.add_argument("--mode", choices=["cpu", "cuda", "integrated", "gpu"], default="cpu")
     parser.add_argument("--ops", type=str, default="resize,grayscale,gaussian,sobel")
     parser.add_argument("--size", type=str, default="1920x1080")
     parser.add_argument("--parallel", type=int, choices=[0, 1], default=1)
@@ -430,9 +724,13 @@ def main():
 
     try:
         t_wall0 = time.perf_counter()
-        if args.mode == "gpu":
+        if args.mode in ("gpu", "cuda"):
             total_ms, device_name, per_image_ms, exec_meta = process_gpu_cuda(
                 img_paths, out_dir, ops, target_wh, parallel=is_parallel
+            )
+        elif args.mode == "integrated":
+            total_ms, device_name, per_image_ms, exec_meta = process_gpu_integrated(
+                img_paths, out_dir, ops, target_wh
             )
         else:
             total_ms, device_name, per_image_ms, exec_meta = process_cpu_opencv(
